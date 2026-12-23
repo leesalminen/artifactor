@@ -1,6 +1,7 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { createHash, randomBytes } from "node:crypto";
+import { Ajv2020 } from "ajv/dist/2020.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -54,6 +55,16 @@ describe("connecting", () => {
     app.close();
     await seat.ctx.close();
   });
+  it("exposes tool inputs usable by clients that import them as JSON Schema 2020-12", async () => {
+    const ajv = new Ajv2020({ allowUnionTypes: true });
+    const { tools } = await mcp.listTools();
+    expect(tools.map((t) => t.name)).toContain("data");
+    for (const { name, inputSchema } of tools) {
+      // Model clients can embed the parameters in a new schema under the MCP default dialect.
+      const { $schema, ...parameters } = inputSchema;
+      expect(() => ajv.compile(parameters), name).not.toThrow();
+    }
+  });
   it("gives a read-only connection only the tools that read", async () => {
     const c = await connect(await ada.token("read"));
     expect((await c.listTools()).tools.map((t) => t.name).sort()).toEqual(["export", "list", "look", "read", "start"]);
@@ -72,6 +83,18 @@ describe("making a page", () => {
     const good = await call("edit", { id, edits: [{ find: "color:#eee;background:#fff", replace: "color:#222;background:#fff" }, { find: "width:1700px;", replace: "" }, { find: "<script>nope()</script>", replace: "" }] });
     expect(text(good)).not.toMatch(/nope|past the/);
     expect(text(await call("edit", { id, edits: [{ find: "not there", replace: "x" }] }))).toMatch(/isn't in the live version/);
+  });
+  it("filters page data with triples and rejects invalid filters", async () => {
+    const { id } = await ada.page(doc("<h1>Fruit</h1>", { db: { fruit: {} } }));
+    const data = (args: object) => call("data", { id, collection: "fruit", ...args });
+    const write = ["lime", "pear"].map((name) => ({ op: "add", data: { name } }));
+    expect(text(await data({ write }))).toContain("2 changes");
+    const result = text(await data({ where: [["name", "in", ["lime"]]] }));
+    expect(result).toContain("lime");
+    expect(result).not.toContain("pear");
+    for (const filter of [["name", "=="], ["name", "bad", "lime"], [1, "==", "lime"]]) {
+      expect((await data({ where: [filter] })).isError).toBe(true);
+    }
   });
   it("names an argument it doesn't know instead of ignoring it", async () => {
     const e = await call("list", { search: "x" }).catch((x) => ({ content: [{ type: "text", text: String(x) }] }));

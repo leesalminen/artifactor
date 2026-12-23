@@ -29,6 +29,12 @@ const id = z.string().describe("The page's id or its URL.");
 const Kind = z.string().max(40).describe(`One of: ${KINDS.join(", ")}. An app is a tool people use; a sheet is cells people fill in and check; a design is screens or options side by side; a dashboard is figures looked at daily; a doc is long text people read and edit together. A one-page notice, plan, schedule or summary is a page. If people will tap it more than read it, it's an app.`);
 const kindly = (k: string | undefined) => { const got = asKind(k); if (k && !got) throw new Oops(422, "bad_kind", `There's no kind "${k}". Kinds: ${KINDS.join(", ")}.`); return got; };
 const Files = z.record(z.string(), z.union([z.string(), z.null()])).describe('Path to text content, e.g. {"index.html": "<!doctype html>…", "css/site.css": "…"}. null deletes a file.');
+// The SDK emits Draft 7 tuples as an array of schemas under "items", invalid in 2020-12.
+// Advertise a fixed-length array in both dialects and still check each position at call time.
+const FilterOps = z.enum(["==", "!=", "<", "<=", ">", ">=", "in", "contains"]);
+const Filter = z.array(z.unknown()).length(3)
+  .pipe(z.tuple([z.string(), FilterOps, z.unknown()]))
+  .describe(`[field, operator, value], e.g. ["score", ">=", 10]. Operators: ${FilterOps.options.join(", ")}.`);
 const Edit = z.object({ path: z.string().optional().describe("Default index.html."), find: z.string().describe("Text that occurs exactly once in the live file."), replace: z.string(), all: z.boolean().optional() });
 
 /** Which brand the page wears, said every time: a page in nobody's colours is easy to miss. */
@@ -157,7 +163,7 @@ export const TOOLS: Tool[] = [
   tool({
     name: "data", title: "Page data", reads: false,
     about: "Reads or changes the records a page keeps. With only an id, lists its collections. Use it to seed starting content, answer questions about what people entered, or fix a record.",
-    input: { id, collection: z.string().optional(), where: z.array(z.tuple([z.string(), z.enum(["==", "!=", "<", "<=", ">", ">=", "in", "contains"]), z.any()])).optional(), order: z.string().optional().describe('A field; "-field" for descending.'), limit: z.number().max(1000).optional(), write: z.array(z.object({ op: z.enum(["add", "set", "update", "remove"]), id: z.string().optional(), data: z.record(z.string(), z.any()).optional() })).max(200).optional() },
+    input: { id, collection: z.string().optional(), where: z.array(Filter).optional(), order: z.string().optional().describe('A field; "-field" for descending.'), limit: z.number().max(1000).optional(), write: z.array(z.object({ op: z.enum(["add", "set", "update", "remove"]), id: z.string().optional(), data: z.record(z.string(), z.any()).optional() })).max(200).optional() },
     run: async (u, x) => {
       const { page, role } = await need(x.id, u, "editor"), h = hub(page.id), who = { id: u.id, role };
       if (!x.collection && (x.write || x.where)) throw new Oops(400, "no_collection", "Say which collection.");
