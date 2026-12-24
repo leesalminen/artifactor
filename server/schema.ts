@@ -38,6 +38,20 @@ const STEPS: string[][] = [
     `create index refs_owner on refs (owner)`,
     `create table reports (id text primary key, page_id text not null, reason text not null, by_user text, made integer not null, closed integer)`,
   ],
+  [
+    // Every address that opens a page's content carries this number, and changing who can open the page changes it.
+    `alter table pages add column access_rev integer not null default 1`,
+    // Pictures of pages with records used to be taken as the owner. The next proof takes one that anyone may see.
+    `update pages set thumb = null where id in (select page_id from versions where json_extract(manifest, '$.db') is not null)`,
+  ],
+  [
+    // How big what's kept is, so that a workspace's storage can be added up. Pictures from old proofs aren't known and count as nothing.
+    `alter table refs add column size integer not null default 0`,
+    `update refs set size = coalesce((select max(json_extract(f.value, '$.size')) from versions v, json_each(v.files) f where v.page_id = refs.owner and json_extract(f.value, '$.hash') = refs.hash), (select max(u.size) from uploads u where u.hash = refs.hash), 0)`,
+    `create index users_guests on users (id) where guest = 1`,
+    // API routes that may use the owner's keys, by what exactly they do. A new owner starts with none.
+    `create table route_oks (page_id text not null, owner_id text not null, hash text not null, made integer not null, primary key (page_id, owner_id, hash))`,
+  ],
 ];
 
 export async function migrate(db: Db) {

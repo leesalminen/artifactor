@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { createToken, ip, visitor } from "./auth.ts";
+import { outbound, readAtMost } from "./bounded.ts";
 import { APP_ORIGIN, APP_URL, PRODUCT } from "./config.ts";
 import { J, one, platform, q } from "./platform.ts";
 import { escapeHtml, limit, newId, Oops, secretToken, sha256, sign, unsign } from "./util.ts";
@@ -40,9 +41,11 @@ async function clientOf(id: string): Promise<Client | null> {
     const url = new URL(id);
     if (url.pathname === "/" || !(await platform().publicHost(url.hostname))) return null;
     try {
-      const r = await platform().outside(url, { redirect: "error", headers: { accept: "application/json" }, signal: AbortSignal.timeout(5000) });
-      const t = await r.text();
-      if (!r.ok || t.length > 10_000) { console.warn("OAuth client metadata fetch failed", r.status, url.hostname); return null; }
+      const { r, t } = await outbound("oauth", async () => {
+        const r = await platform().outside(url, { redirect: "error", headers: { accept: "application/json" }, signal: AbortSignal.timeout(5000) });
+        return { r, t: new TextDecoder().decode(await readAtMost(r, 10_000)) };
+      });
+      if (!r.ok) { console.warn("OAuth client metadata fetch failed", r.status, url.hostname); return null; }
       const d = JSON.parse(t);
       if (d.client_id !== id || !Array.isArray(d.redirect_uris)) console.warn("OAuth client metadata invalid", url.hostname, { idMatches: d.client_id === id, hasRedirects: Array.isArray(d.redirect_uris) });
       return d.client_id === id && Array.isArray(d.redirect_uris) ? { id, name: String(d.client_name ?? url.hostname).slice(0, 80), redirects: d.redirect_uris.filter(goodRedirect), host: url.hostname } : null;
@@ -56,7 +59,9 @@ const allowed = (c: Client, uri: string) => c.redirects.some((r) => { if (r === 
 
 interface Ask { client_id: string; redirect_uri: string; code_challenge: string; state?: string; scope: string; resource?: string; exp: number; name: string }
 oauth.get("/authorize", async (c) => {
-  const p = c.req.query(), client = p.client_id ? await clientOf(p.client_id) : null;
+  const p = c.req.query();
+  if (/^https:/.test(p.client_id ?? "")) limit(`client:${ip(c)}`, 20, 30);
+  const client = p.client_id ? await clientOf(p.client_id) : null;
   if (!client) return c.html(page("This app can't connect", "<p>It didn't say who it is in a way this server could check. Update the app and try again.</p>"), 400);
   if (!p.redirect_uri || !goodRedirect(p.redirect_uri) || !allowed(client, p.redirect_uri)) return c.html(page("This app can't connect", "<p>It asked to be answered at an address it hadn't registered.</p>"), 400);
   const back = (error: string) => c.redirect(answer(p.redirect_uri, { error, state: p.state }));

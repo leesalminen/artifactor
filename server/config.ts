@@ -46,4 +46,9 @@ export const LIMITS = {
   docBytes: 256 * 1024,
   dataBytesPerPage: mb("MAX_DATA_MB", 100),
   guestPages: Number(env.GUEST_PAGES ?? 25),
+  /** Files, uploads and pictures of everything one person owns. 0 means no limit. */
+  storageBytes: mb("MAX_STORAGE_MB", 2048) || Infinity,
+  guestStorageBytes: mb("GUEST_STORAGE_MB", 100) || Infinity,
+  /** All guests together. Making another guest is free, so a limit on each one alone would limit nothing. */
+  allGuestsStorageBytes: mb("ALL_GUESTS_STORAGE_MB", 5120) || Infinity,
 };

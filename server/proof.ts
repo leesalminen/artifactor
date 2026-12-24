@@ -1,14 +1,14 @@
 import type { BrowserContext, Locator, Page as Tab } from "playwright-core";
 import type { Audit, Finding } from "../runtime/audit.ts";
-import type { Page } from "./access.ts";
-import { hold, putBlob } from "./blobs.ts";
+import type { Page, Role } from "./access.ts";
+import { hold, putBlob, type Held } from "./blobs.ts";
 import { brandById, lookOf, offBrand } from "./brands.ts";
 import { CONTENT_HOST } from "./config.ts";
 import { J, one, platform, q } from "./platform.ts";
 import { getVersion, readText, type Version } from "./pages.ts";
 import { lay, onPaper, press, prints, sheetsOf } from "./paper.ts";
 import { readPage } from "./page.ts";
-import { CDN_HOSTS, contentUrl, serveContent } from "./serve.ts";
+import { CDN_HOSTS, HELD, proofUrl, serveContent, type Actor } from "./serve.ts";
 import { escapeHtml, Oops, pause, serial } from "./util.ts";
 
 /**
@@ -16,7 +16,7 @@ import { escapeHtml, Oops, pause, serial } from "./util.ts";
  * back to whoever published. An agent sees what it made before anyone else does.
  */
 export interface Issue { rule: string; level: Finding["level"]; say: string; where?: string[]; count?: number; in: string[] }
-export interface Proof { at: number; ms: number; issues: Issue[]; notes: string[]; shots: Record<string, string>; outline: string[]; words: number; height: number; brand?: string; sheets?: number }
+export interface Proof { at: number; ms: number; issues: Issue[]; notes: string[]; shots: Record<string, string>; outline: string[]; words: number; height: number; brand?: string; sheets?: number; /** Who ran it, and whether it read the page's records, which others may not be allowed to see. */ by?: string; private?: boolean }
 
 const VIEWS = {
   desktop: { width: 1280, height: 800, dark: false, phone: false },
@@ -46,12 +46,12 @@ async function turn<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 /** Lends a loaded page to an export. */
-export function withPage<T>(p: Page, n: number, o: { width: number; height: number; scale: number; file?: string }, fn: (tab: Tab, ctxOf: (o: any) => Promise<BrowserContext>) => Promise<T>): Promise<T> {
+export function withPage<T>(p: Page, n: number, who: Actor, o: { width: number; height: number; scale: number; file?: string }, fn: (tab: Tab, ctxOf: (o: any) => Promise<BrowserContext>) => Promise<T>): Promise<T> {
   return turn(async () => {
     const br = await platform().browser();
     if (!br) throw new Oops(503, "no_browser", "This server has no browser, so it can only export HTML, source, Markdown and data.");
     try {
-      const { ctx, tab } = await open(p, await getVersion(p.id, n), { width: o.width, height: o.height, dark: false, phone: false, file: o.file }, p.brand_id, (x) => br.browser.newContext({ ...x, deviceScaleFactor: o.scale }), br.local);
+      const { ctx, tab } = await open(p, who, await getVersion(p.id, n), { width: o.width, height: o.height, dark: false, phone: false, file: o.file }, p.brand_id, (x) => br.browser.newContext({ ...x, deviceScaleFactor: o.scale }), br.local);
       try { await walk(tab); return await fn(tab, br.browser.newContext.bind(br.browser) as any); } finally { await ctx.close().catch(() => {}); }
     } finally { await br.done(); }
   });
@@ -60,10 +60,11 @@ export function withPage<T>(p: Page, n: number, o: { width: number; height: numb
 /** Pages written for a service that has a model may call it: `claude.complete`, `claude.use("sample")` or the old `artifactor.ai`. */
 const ASKS = `[...document.scripts].some((s)=>/\\bclaude\\s*\\??\\.\\s*complete\\b|\\bclaude\\s*\\??\\.\\s*use\\(\\s*["']sample|\\bartifactor\\s*\\.\\s*ai\\b/.test(s.textContent))`;
 
-interface Seen { errors: string[]; blocked: Set<string>; failed: Set<string> }
-async function open(p: Page, v: Version, view: View, brand: string | null, ctxOf: (o: any) => Promise<BrowserContext>, local: boolean) {
+const opOf = (body: string | null) => { try { return JSON.parse(body ?? "").op; } catch { return null; } };
+interface Seen { errors: string[]; blocked: Set<string>; failed: Set<string>; /** It asked for the page's records, or who is behind them. */ data: boolean; /** API calls that aren't made while checking. */ held: Set<string> }
+async function open(p: Page, who: Actor, v: Version, view: View, brand: string | null, ctxOf: (o: any) => Promise<BrowserContext>, local: boolean) {
   const ctx = await ctxOf({ viewport: { width: view.width, height: view.height }, colorScheme: view.dark ? "dark" : "light", isMobile: view.phone, hasTouch: view.phone, deviceScaleFactor: view.phone ? 2 : 1, acceptDownloads: false, serviceWorkers: "block" });
-  const seen: Seen = { errors: [], blocked: new Set(), failed: new Set() };
+  const seen: Seen = { errors: [], blocked: new Set(), failed: new Set(), data: false, held: new Set() };
   if (local) {
     // Pages are served straight from this process, and nothing they load can reach our own network.
     await ctx.route("**/*", async (r) => {
@@ -83,6 +84,7 @@ async function open(p: Page, v: Version, view: View, brand: string | null, ctxOf
   if (view.as || view.keep) await ctx.addInitScript(`${view.as ? `window.__afAs=${J(view.as)};` : ""}${view.keep ? "window.__afKeep=1;" : ""}`);
   const tab = await ctx.newPage();
   tab.setDefaultTimeout(6000);
+  tab.on("request", (r) => { if (r.method() === "POST" && /\/_op$/.test(r.url()) && opOf(r.postData()) !== "me") seen.data = true; });
   tab.on("pageerror", (e) => seen.errors.push(`${e.name}: ${e.message}`.slice(0, 300)));
   tab.on("dialog", (d) => d.dismiss().catch(() => {}));
   tab.on("console", (m) => {
@@ -93,8 +95,10 @@ async function open(p: Page, v: Version, view: View, brand: string | null, ctxOf
     else if (!/^Failed to load resource|favicon/i.test(t)) seen.errors.push(t.slice(0, 300));
   });
   tab.on("requestfailed", (r) => { const why = r.failure()?.errorText ?? ""; if (/csp|BLOCKED_BY_CLIENT/i.test(why)) { if (/csp/i.test(why)) seen.blocked.add(new URL(r.url()).host); } else if (!/ABORTED/.test(why)) seen.failed.add(r.url().slice(0, 200)); });
-  tab.on("response", (r) => { if (r.status() >= 400 && !/favicon/.test(r.url())) seen.failed.add(`${short(r.url())} (${r.status()})`); });
-  await tab.goto(contentUrl(p, v.n, "proof", { brand, user: p.owner_id }) + (view.file ?? "").split("/").map(encodeURIComponent).join("/"), { waitUntil: "load", timeout: 25000 }).catch((e) => { if (!/Timeout/.test(String(e))) throw e; seen.errors.push("The page didn't finish loading within 25 seconds."); });
+  tab.on("response", (r) => { if (r.headers()[HELD]) seen.held.add(`${r.request().method()} ${short(r.url())}`); else if (r.status() >= 400 && !/favicon/.test(r.url())) seen.failed.add(`${short(r.url())} (${r.status()})`); });
+  const first = await tab.goto(proofUrl(p, v.n, view.as ? { ...who, as: view.as as Role } : who, brand) + (view.file ?? "").split("/").map(encodeURIComponent).join("/"), { waitUntil: "load", timeout: 25000 }).catch((e) => { if (!/Timeout/.test(String(e))) throw e; seen.errors.push("The page didn't finish loading within 25 seconds."); return null; });
+  // Better no picture than one of a closed door.
+  if (first?.status() === 403) { await ctx.close().catch(() => {}); throw new Oops(403, "not_allowed", "Access to this page changed while it was being opened."); }
   await settle(tab);
   return { ctx, tab, seen };
 }
@@ -109,20 +113,24 @@ const calm = (tab: Tab) => tab.evaluate(`Promise.race([Promise.allSettled(docume
 const short = (u: string) => u.replace(/\/~[^/]+\//, "/").replace(/^https?:\/\/[^/]*\.?view[^/]*/, "").slice(0, 160);
 const script = async () => Buffer.from((await platform().asset("assets/audit.js"))!.body).toString("utf8");
 const shoot = (tab: Tab, o: { full?: boolean; height?: number; width?: number } = {}) => tab.screenshot({ type: "jpeg", quality: 82, ...(o.full ? { fullPage: true, clip: undefined } : {}), animations: "allow", timeout: 15000 });
-const save = async (b: Buffer) => (await putBlob(b)).hash;
 
-export async function proof(p: Page, n: number): Promise<Proof | null> {
-  return serial(`proof:${p.id}`, () => turn(async () => {
+/** What an API was not asked, and why. */
+export const notSent = (calls: string[]) => `Not sent, because this is only a check: ${calls.slice(0, 5).join(", ")}. The page got an error instead of an answer.`;
+
+export async function proof(asked: Page, n: number, who: Actor): Promise<Proof | null> {
+  return serial(`proof:${asked.id}`, () => turn(async () => {
+    const p = (await one<Page>("select * from pages where id = ?", [asked.id])) ?? asked;
     const v = await getVersion(p.id, n);
     const br = await platform().browser();
     if (!br) return null;
-    let deck = false, wide: Buffer | null = null, sheets: number | undefined;
+    const held = new Set<string>();
+    let data = false, deck = false, wide: Buffer | null = null, sheets: number | undefined;
     const frames: Frame[] = [], films: Record<string, Frame[]> = {}, t0 = Date.now(), js = await script();
-    const issues: Issue[] = [], notes: string[] = [], shots: Record<string, string> = {}, raw: Record<string, Buffer> = {}, audits: Record<string, Audit> = {};
+    const issues: Issue[] = [], notes: string[] = [], shots: Record<string, string> = {}, kept: Held[] = [], raw: Record<string, Buffer> = {}, audits: Record<string, Audit> = {};
     const add = (i: Omit<Issue, "in">, where: string) => { const same = issues.find((x) => x.rule === i.rule && x.say.replace(/[\d.]+px/g, "") === i.say.replace(/[\d.]+px/g, "")); if (same) { if (!same.in.includes(where)) same.in.push(where); } else issues.push({ ...i, in: [where] }); };
     try {
       await Promise.all(Object.entries(VIEWS).map(async ([name, view]) => {
-        const { ctx, tab, seen } = await open(p, v, view, p.brand_id, (o) => br.browser.newContext(o), br.local);
+        const { ctx, tab, seen } = await open(p, who, v, view, p.brand_id, (o) => br.browser.newContext(o), br.local);
         try {
           raw[name] = await shoot(tab);
           audits[name] = (await tab.evaluate(`${js};__af.audit({phone:${view.phone},kind:${J(p.kind)}})`)) as Audit;
@@ -156,15 +164,18 @@ export async function proof(p: Page, n: number): Promise<Proof | null> {
           for (const e of new Set(seen.errors)) add({ rule: "script", level: "error", say: `Script error: ${e}` }, name);
           for (const h of seen.blocked) add({ rule: "blocked", level: "error", say: `The page tried to reach ${h}, and that is blocked. Add "${h}" to "connect" in the page's artifactor block, or load it from an allowed CDN (${CDN_HOSTS.slice(0, 4).join(", ")}).` }, name);
           for (const u of seen.failed) add({ rule: "failed", level: "error", say: `Didn't load: ${short(u)}` }, name);
-        } finally { await ctx.close().catch(() => {}); }
+          for (const u of seen.held) held.add(u);
+        } finally { data ||= seen.data; await ctx.close().catch(() => {}); }
       }));
       // A site's other pages, and the page as the people it's shared with will see it.
       const code = (await Promise.all(Object.keys(v.files).filter((f) => /\.(html?|m?js)$/.test(f) && v.files[f].size < 600_000).slice(0, 12).map((f) => readText(v.files, f)))).join("\n");
       const rest = Object.keys(v.files).filter((f) => /\.html?$/.test(f) && f !== "index.html").sort().slice(0, 6), sides: Frame[] = [];
       const apart = /\bme\s*(\?\.|\.)\s*(can|role)\b|\bcan\s*(\?\.|\.)\s*(write|edit)\b/.test(code) && !/^(deck|board|doc|sheet)$/.test(p.kind), guest = p.visibility === "private" ? "contributor" : p.link_role;
+      // The picture for link previews is for anyone, so when there are records it's taken with a stranger's access.
+      const records = data, strangers = [...new Set<Role>([...(apart ? [guest] : []), ...(records ? ["viewer" as const] : [])])];
       await Promise.all([
         ...(rest.length ? (["desktop", "phone"] as const) : []).map(async (name) => {
-          const view = VIEWS[name], home = contentUrl(p, n, "proof", { brand: p.brand_id, user: p.owner_id }), { ctx, tab, seen } = await open(p, v, { ...view, file: rest[0] }, p.brand_id, (o) => br.browser.newContext(o), br.local);
+          const view = VIEWS[name], home = proofUrl(p, n, who, p.brand_id), { ctx, tab, seen } = await open(p, who, v, { ...view, file: rest[0] }, p.brand_id, (o) => br.browser.newContext(o), br.local);
           try {
             for (const [i, file] of rest.entries()) {
               if (i) { seen.errors.length = 0; seen.failed.clear(); await tab.goto(home + file.split("/").map(encodeURIComponent).join("/"), { waitUntil: "load", timeout: 20000 }).catch(() => {}); await settle(tab); }
@@ -178,10 +189,10 @@ export async function proof(p: Page, n: number): Promise<Proof | null> {
               const more = await readText(v.files, file).then((t) => readPage(t).manifest.screens, () => undefined);
               films[name] = [...(films[name] ?? []), ...(await screensOf(tab, more, view, name, add))];
             }
-          } finally { await ctx.close().catch(() => {}); }
+          } finally { data ||= seen.data; await ctx.close().catch(() => {}); }
         }),
         ...(!deck && prints(p, code) ? [0] : []).map(async () => {
-          const { ctx, tab } = await open(p, v, VIEWS.desktop, p.brand_id, (o) => br.browser.newContext(o), br.local);
+          const { ctx, tab } = await open(p, who, v, VIEWS.desktop, p.brand_id, (o) => br.browser.newContext(o), br.local);
           try {
             await walk(tab);
             const s = await lay(tab), a = (await tab.evaluate(`${js};__af.audit({kind:${J(p.kind)}})`).catch(() => null)) as Audit | null, got = await sheetsOf(br.browser.newContext.bind(br.browser) as any, await press(tab)), said = onPaper(p.kind, a, s, got);
@@ -190,14 +201,17 @@ export async function proof(p: Page, n: number): Promise<Proof | null> {
             notes.push(...said.notes);
           } catch (e) { console.error("paper:", e); } finally { await ctx.close().catch(() => {}); }
         }),
-        ...(apart ? [0] : []).map(async () => {
-          const { ctx, tab } = await open(p, v, { ...VIEWS.desktop, as: guest }, p.brand_id, (o) => br.browser.newContext(o), br.local);
+        ...strangers.map(async (role) => {
+          const { ctx, tab } = await open(p, who, v, { ...VIEWS.desktop, as: role }, p.brand_id, (o) => br.browser.newContext(o), br.local);
           try {
-            const shot = await shoot(tab), a = (await tab.evaluate(`${js};__af.audit({kind:${J(p.kind)}})`).catch(() => null)) as Audit | null, own = audits.desktop;
+            const shot = await shoot(tab);
+            if (records && role === "viewer") raw.visitor = shot;
+            if (!apart || role !== guest) return;
+            const a = (await tab.evaluate(`${js};__af.audit({kind:${J(p.kind)}})`).catch(() => null)) as Audit | null, own = audits.desktop;
             if (!a || !own || (a.words === own.words && Math.abs(a.height - own.height) < 8)) return;
             raw.guest = shot;
             for (const f of a.findings) if (f.level !== "note" && !own.findings.some((x) => x.rule === f.rule && x.say === f.say)) add(f, `as a ${guest}`);
-            notes.push(`People you share it with see something else than you do. The last picture is theirs, as a ${guest}, and it's the one used for link previews.`);
+            notes.push(`People you share it with see something else than you do. The last picture is theirs, as a ${guest}${records && guest !== "viewer" ? "" : ", and it's the one used for link previews"}.`);
           } finally { await ctx.close().catch(() => {}); }
         }),
       ]);
@@ -225,13 +239,14 @@ export async function proof(p: Page, n: number): Promise<Proof | null> {
       if (film.length) raw.screens = await strip(br.browser.newContext.bind(br.browser) as any, film);
       else if (/^(game|app)$/.test(p.kind)) notes.push(`Only the first screen was checked. Name the others in the artifactor block and each gets measured and photographed too: "screens": ${p.kind === "game" ? '{"Playing": [{"click": "Start"}], "Lost": "endGame(false)"}' : '{"Adding": [{"click": "Add one"}], "Full": "fillWithSamples(40)"}'}.`);
       if (sides.length) raw.pages = await strip(br.browser.newContext.bind(br.browser) as any, sides.sort((a, b) => rest.findIndex((f) => a.name.startsWith(f)) - rest.findIndex((f) => b.name.startsWith(f)) || b.w - a.w));
-      for (const [k, b] of Object.entries(raw)) if (!/^(tall|wide)$/.test(k)) shots[k] = await save(b);
-      await hold(p.id, Object.values(shots));
+      for (const [k, b] of Object.entries(raw)) if (!/^(tall|wide)$/.test(k)) { const h = await putBlob(b); shots[k] = h.hash; kept.push(h); }
+      await hold(p.id, kept);
+      if (held.size) notes.push(notSent([...held]));
       const order = { error: 0, warn: 1, note: 2 };
       issues.sort((a, b) => order[a.level] - order[b.level] || Number(b.rule === "blank") - Number(a.rule === "blank"));
-      const out: Proof = { at: Date.now(), ms: Date.now() - t0, issues, notes, shots, outline: audits.desktop?.outline ?? [], words: audits.desktop?.words ?? 0, height: audits.desktop?.height ?? 0, brand: brand?.name, sheets };
+      const out: Proof = { at: Date.now(), ms: Date.now() - t0, issues, notes, shots, outline: audits.desktop?.outline ?? [], words: audits.desktop?.words ?? 0, height: audits.desktop?.height ?? 0, brand: brand?.name, sheets, by: who.id, private: data };
       await q("update versions set proof = ? where page_id = ? and n = ?", [J(out), p.id, n]);
-      if (n === (await one("select live from pages where id = ?", [p.id]))?.live) await q("update pages set thumb = ? where id = ?", [shots.guest ?? shots.desktop, p.id]);
+      if (n === (await one("select live from pages where id = ?", [p.id]))?.live) await q("update pages set thumb = ? where id = ?", [records ? (shots.visitor ?? null) : (shots.guest ?? shots.desktop), p.id]);
       return out;
     } finally { await br.done(); }
   }));
@@ -445,7 +460,7 @@ function hands(tab: Tab, said: string[]) {
 }
 
 /** Opens the page, does what it's told, and reports what it sees. Data changes made here are thrown away. */
-export async function look(p: Page, n: number, o: LookInput) {
+export async function look(p: Page, n: number, who: Actor, o: LookInput) {
   return turn(async () => {
     const v = await getVersion(p.id, n), pages = Object.keys(v.files).filter((f) => /\.html?$/.test(f));
     if (o.path) { const file = [o.path, `${o.path}.html`, `${o.path}/index.html`].map((f) => f.replace(/^\/+/, "")).find((f) => v.files[f]); if (!file) throw new Oops(404, "no_file", `This site has no "${o.path}". Its pages: ${pages.join(", ")}.`); o = { ...o, path: file }; }
@@ -453,7 +468,7 @@ export async function look(p: Page, n: number, o: LookInput) {
     if (!br) throw new Oops(503, "no_browser", "This server has no browser, so it can't look at pages.");
     const width = Math.min(2000, Math.max(280, o.width ?? 1280)), height = Math.min(2000, Math.max(300, o.height ?? (width < 600 ? 844 : 800)));
     try {
-      const { ctx, tab, seen } = await open(p, v, { width, height, dark: o.theme === "dark", light: o.theme === "light", phone: width < 600, as: o.as, keep: o.steps?.some((s) => s.reload), file: o.path, data: o.data }, o.brand === undefined ? p.brand_id : o.brand, (x) => br.browser.newContext(x), br.local);
+      const { ctx, tab, seen } = await open(p, who, v, { width, height, dark: o.theme === "dark", light: o.theme === "light", phone: width < 600, as: o.as, keep: o.steps?.some((s) => s.reload), file: o.path, data: o.data }, o.brand === undefined ? p.brand_id : o.brand, (x) => br.browser.newContext(x), br.local);
       try {
         const said: string[] = [], { at, near, step } = hands(tab, said);
         const turnTo = async () => {
@@ -476,7 +491,7 @@ export async function look(p: Page, n: number, o: LookInput) {
         const image = o.selector ? await (await at(o.selector)).screenshot({ type: "jpeg", quality: 85 }).catch(() => { throw new Oops(422, "not_found_on_page", `Nothing on the page matches "${o.selector}".`); }) : await tab.screenshot({ type: "jpeg", quality: 85, fullPage: o.full });
         const audit = (await tab.evaluate(`${await script()};__af.audit({phone:${width < 600}})`)) as Audit;
         const all = film.length ? await strip(br.browser.newContext.bind(br.browser) as any, film) : null;
-        return { image: all ?? image, value, broke, said, long: o.full ? audit.height : 0, audit, errors: [...new Set(seen.errors)], blocked: [...seen.blocked], failed: [...seen.failed].map(short), width, height };
+        return { image: all ?? image, value, broke, said, long: o.full ? audit.height : 0, audit, errors: [...new Set(seen.errors)], blocked: [...seen.blocked], failed: [...seen.failed].map(short), held: [...seen.held], width, height };
       } finally { await ctx.close().catch(() => {}); }
     } finally { await br.done(); }
   });

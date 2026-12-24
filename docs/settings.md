@@ -17,7 +17,7 @@ Set these as environment variables, in `.env` with Docker, or with `--var NAME=V
 | Name | Default | What it does |
 |---|---|---|
 | `SIGNUPS` | `open` | `invite` lets in only admins and people something was shared with. |
-| `ANONYMOUS` | `on` | `off` means publishing needs an account. When on, unclaimed pages last a day. |
+| `ANONYMOUS` | `on` | `off` means making pages, copies and brands needs an account. Guests can still add to a page whose owner lets them. When on, unclaimed pages last a day. |
 | `ADMIN_EMAILS` | | Who can handle reports and pick the pages in Explore. Separate with commas. |
 | `SECRET` | made on first start | Signs page addresses and encrypts saved API keys. Keep it the same, or people have to enter their keys again. On a server it lives in `DATA_DIR/secret`. |
 | `SOURCE_URL` | | Shown as "Source" in the footer. If you change the code and run it for others, the AGPL asks you to offer them yours. |
@@ -52,4 +52,7 @@ Sign-in codes and invitations. Without mail, a code is shown on screen only to s
 | `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | | Keeps files in any S3-compatible storage. |
 | `MAX_FILE_MB`, `MAX_PUBLISH_MB` | `32`, `64` | The largest file, and the largest page with all its files. 24 and 24 on Cloudflare, where a Worker has 128 MB of memory. |
 | `MAX_DATA_MB` | `100` | What one page can store as records. |
-| `GUEST_PAGES` | `25` | Pages someone can keep before adding an email. |
+| `GUEST_PAGES` | `25` | Pages, and brands, someone can keep before adding an email. |
+| `MAX_STORAGE_MB` | `2048` | Files, uploads and pictures of everything one account owns, old versions and the trash included. Records aren't part of it. Whoever uploads, it counts for the owner of the page; people who can't edit may fill half. `0` for no limit. |
+| `GUEST_STORAGE_MB` | `100` | The same, for someone without an account. |
+| `ALL_GUESTS_STORAGE_MB` | `5120` | The same, for everyone without an account together. When it's full, they have to sign in to add more. |

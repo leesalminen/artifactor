@@ -33,7 +33,7 @@ Rules per collection: `read` and `write` are `viewer`, `contributor`, `editor` o
 
 **Files.** `const f = await artifactor.files.upload(file)`, then use `f.url` in `src`. `artifactor.download("plan.csv", text)` saves to the viewer's device.
 
-**APIs with a key.** Declare a route and keep the key on the server: `"api": {"weather": {"url": "https://api.example.com/v1", "headers": {"authorization": "Bearer ${WEATHER_KEY}"}, "cache": 300}}`, then `artifactor.api("weather/today?city=Oslo")`. The owner saves WEATHER_KEY in Settings.
+**APIs with a key.** Declare a route and keep the key on the server: `"api": {"weather": {"url": "https://api.example.com/v1", "headers": {"authorization": "Bearer ${WEATHER_KEY}"}, "cache": 300}}`, then `artifactor.api("weather/today?city=Oslo")`. The owner saves WEATHER_KEY in Settings. Only `GET` works unless you list `"methods": ["GET", "POST"]`. Viewers may `GET`, contributors the rest; `"role": "editor"`, or `"role": {"GET": "viewer", "POST": "owner"}`, sets it otherwise (`viewer`, `contributor`, `editor`, `owner`). When someone other than the owner adds or changes a route with a key, it answers 403 until the owner allows it on the page. The check and `look` only send `GET`, so handle an error answer kindly.
 
 <!--/live-->
 **Tweaks** are controls the owner gets beside the page: `color`, `range` (min, max, step, unit), `select` (options), `toggle`, each bound to a CSS variable (`var`) or a `data-` attribute on the root (`attr`). Give each the `value` your CSS already has; it only takes over once the owner changes it, so dark mode keeps its own colours. Offer three to six that are really worth changing.

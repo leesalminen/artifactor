@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { atLeast, need, tell, versionFor, type Page } from "./access.ts";
+import { atLeast, need, proofFor, tell, versionFor, type Page } from "./access.ts";
 import type { User } from "./auth.ts";
 import { getBlob, hold, putBlob } from "./blobs.ts";
 import { brandById, brandFromSite, brandNotes, contract, getBrand, listBrands, lookOf, readTokens, saveBrand } from "./brands.ts";
@@ -12,7 +12,8 @@ import { people } from "./ops.ts";
 import { asKind, fork, getVersion, KINDS, pageUrl, publish, readText, restore } from "./pages.ts";
 import { Step } from "./page.ts";
 import { hub, J, q } from "./platform.ts";
-import { describe, look, proof, type Proof } from "./proof.ts";
+import { describe, look, notSent, proof, type Proof } from "./proof.ts";
+import { asking } from "./proxy.ts";
 import { audience, grantsOf, share } from "./share.ts";
 import { isText, limit, Oops, sign } from "./util.ts";
 
@@ -21,7 +22,7 @@ export const exportsOn = (at: number) => `export:${new Date(at).toISOString().sl
 
 /** What agents can do, described once. The MCP server, plain HTTP and the tests all use this list. */
 export interface Answer { text: string; images?: { data: Buffer; type: string; /** What it shows. */ name?: string }[]; data?: Record<string, unknown> }
-export interface Tool<S extends z.ZodRawShape = any> { name: string; title: string; about: string; input: S; reads: boolean; destroys?: boolean; run(u: User, x: z.infer<z.ZodObject<S>>): Promise<Answer> }
+export interface Tool<S extends z.ZodRawShape = any> { name: string; title: string; about: string; input: S; reads: boolean; destroys?: boolean; /** `how.reads`: the token can only read. */ run(u: User, x: z.infer<z.ZodObject<S>>, how: { reads: boolean }): Promise<Answer> }
 const tool = <S extends z.ZodRawShape>(t: Tool<S>) => t as Tool;
 
 const id = z.string().describe("The page's id or its URL.");
@@ -53,13 +54,18 @@ async function keptTheirs(r: Awaited<ReturnType<typeof publish>>): Promise<strin
   const held = new Set((await hub(r.page.id).collections()).filter((c) => c.n > 0).map((c) => c.collection)), stuck = changed.filter(([k]) => held.has(k));
   return stuck.map(([k, v]) => `Careful: people have already changed this ${v.what}, so they keep seeing their version and not the new content inside <af-${k in { doc: 1, board: 1, sheet: 1 } ? k : v.what}>. To change theirs, use \`data\` on the collection "${k}". To start over with yours, add collection="${k}2" to the element; what they wrote stays stored under "${k}".`).join(" ");
 }
+/** A route that waits for the owner looks broken until they've said yes, so say why. */
+async function keysWanted(u: User, r: Awaited<ReturnType<typeof publish>>): Promise<string> {
+  const a = await asking(r.page, r.version.manifest);
+  return a.length ? `${a.map((x) => `"${x.name}" (${x.keys.join(", ")})`).join(", ")} won't answer yet: ${a.length > 1 ? "these API routes use keys" : "this API route uses a key"} of the page's owner. ${u.id === r.page.owner_id ? "Your person has to allow it: a button for that shows when they open the page." : "Ask the owner to open the page and allow it."}` : "";
+}
 async function published(u: User, r: Awaited<ReturnType<typeof publish>>, wants: boolean, unsaid = false): Promise<Answer> {
   const url = pageUrl(r.page);
   let pf: Proof | null = null;
-  if (wants) pf = r.unchanged && r.version.proof ? r.version.proof : await proof(r.page, r.version.n).catch((e) => { console.error("proof:", e); return null; });
+  if (wants) pf = (r.unchanged && proofFor(r.version, r.page, u)) || await proof(r.page, r.version.n, { id: u.id, role: r.role }).catch((e) => { console.error("proof:", e); return null; });
   const s = pf?.shots, pics = (await Promise.all(([[s?.sheet, "first screens"], [s?.long, "the whole page"], [s?.screens, "each screen, slide or frame"], [s?.pages, "the other pages"], [s?.pocket, "the whole page on a phone"], [s?.paper, "on paper"], [s?.guest, "as a visitor sees it"]] as [string | undefined, string][]).map(async ([h, name]) => (h ? { data: await getBlob(h), name } : null)))).filter((b): b is { data: Buffer; name: string } => !!b?.data);
   return {
-    text: [`${r.created ? "Published" : r.unchanged ? "Nothing changed; still" : "Updated to"} version ${r.version.n} of "${r.page.title}".`, url, r.merged, await keptTheirs(r), await wearing(u, r.page, r.created || !!r.redressed), unsaid && r.created ? `Kept as kind: ${r.page.kind}, since you didn't say.${r.page.kind === "page" ? " If people use it more than they read it, publish again with kind: app or game, and the check looks for what matters there." : ""}` : "", wants ? describe(pf) : "Not proofed.", r.created ? `${await audience(r.page)}${r.page.visibility === "private" ? " If other people are meant to use it, tell the person it needs sharing (`share`), and do it if they've asked for that." : ""}` : ""].filter(Boolean).join("\n\n"),
+    text: [`${r.created ? "Published" : r.unchanged ? "Nothing changed; still" : "Updated to"} version ${r.version.n} of "${r.page.title}".`, url, r.merged, await keysWanted(u, r), await keptTheirs(r), await wearing(u, r.page, r.created || !!r.redressed), unsaid && r.created ? `Kept as kind: ${r.page.kind}, since you didn't say.${r.page.kind === "page" ? " If people use it more than they read it, publish again with kind: app or game, and the check looks for what matters there." : ""}` : "", wants ? describe(pf) : "Not proofed.", r.created ? `${await audience(r.page)}${r.page.visibility === "private" ? " If other people are meant to use it, tell the person it needs sharing (`share`), and do it if they've asked for that." : ""}` : ""].filter(Boolean).join("\n\n"),
     images: pics.map((p) => ({ ...p, type: "image/jpeg" })),
     data: { id: r.page.id, url, version: r.version.n, title: r.page.title, ...(r.merged ? { merged: true } : {}), ...(pf ? { issues: pf.issues.length } : {}) },
   };
@@ -83,29 +89,29 @@ export const TOOLS: Tool[] = [
       kind: Kind.optional(), brand: z.string().optional().describe('A brand by name; "none" to go without. If the page is for a company, make its brand first.'), direction: z.string().optional().describe("Not needed when the page links /_look/ID.css. Otherwise the id of the art direction you used."), folder: z.string().optional(),
       base: z.number().optional().describe("The version you started from. If someone published since, their changes and yours are merged."), replace_all: z.boolean().optional().describe("Drop files you didn't send. By default they stay."), note: z.string().optional().describe("What changed, for the history."), proof: z.boolean().optional().describe("false skips the browser check."),
     },
-    run: async (u, x) => { limit(`publish:${u.id}`, 30, 60); if (!x.id && !x.files) throw new Oops(422, "bad_input", 'publish: send files, e.g. {"index.html": "<!doctype html>…"}.'); return published(u, await publish(u, { ...x, kind: kindly(x.kind), replaceAll: x.replace_all, via: "agent" } as any), x.proof !== false, !x.kind); },
+    run: async (u, x) => { limit(`publish:${u.id}`, 30, 60); if (!x.id && !x.files) throw new Oops(422, "bad_input", 'publish: send files, e.g. {"index.html": "<!doctype html>…"}.'); return published(u, await publish(u, { ...x, kind: kindly(x.kind), replaceAll: x.replace_all, via: "agent", vouch: true } as any), x.proof !== false, !x.kind); },
   }),
   tool({
     name: "edit", title: "Edit a page", reads: false,
     about: "Changes a published page by replacing exact text, without sending the whole file. All edits apply or none do. Returns the new proof.",
     input: { id, edits: z.array(Edit).min(1).max(60), note: z.string().optional(), title: z.string().optional(), brand: z.string().optional(), proof: z.boolean().optional() },
-    run: async (u, x) => { limit(`publish:${u.id}`, 30, 60); return published(u, await publish(u, { id: x.id, edits: x.edits as any, note: x.note ?? inShort(x.edits), title: x.title, brand: x.brand, via: "agent" }), x.proof !== false); },
+    run: async (u, x) => { limit(`publish:${u.id}`, 30, 60); return published(u, await publish(u, { id: x.id, edits: x.edits as any, note: x.note ?? inShort(x.edits), title: x.title, brand: x.brand, via: "agent", vouch: true }), x.proof !== false); },
   }),
   tool({
     name: "look", title: "Look at a page", reads: true,
-    about: "Opens a page in a real browser and returns a screenshot at full size. Use it to inspect one area or slide closely, try an interaction before trusting it (steps), check a size or theme, see it as a visitor would (as), or measure something (run). You act as the page's owner unless you say otherwise. Each look starts fresh: what the page saves lasts until the look ends, reloads included, and never reaches the real data.",
+    about: "Opens a page in a real browser and returns a screenshot at full size. Use it to inspect one area or slide closely, try an interaction before trusting it (steps), check a size or theme, see it as a visitor would (as), or measure something (run). You act as the person you work for, with the access they have, unless you say otherwise. Each look starts fresh: what the page saves lasts until the look ends, reloads included, and never reaches the real data.",
     input: {
-      id, width: z.number().optional().describe("Default 1280. Under 600 behaves like a phone."), height: z.number().optional(), theme: z.enum(["light", "dark"]).optional(), path: z.string().optional().describe("Another page of the same site, e.g. about.html."), slide: z.number().int().min(1).optional().describe("One slide of a deck, or one frame of a canvas, up close. Counts from 1."), as: z.enum(["viewer", "commenter", "contributor", "editor"]).optional().describe("See and use it as somebody else with this access."), each: z.boolean().optional().describe("One picture of every step side by side, instead of only the end."), full: z.boolean().optional().describe("The whole length of the page."), selector: z.string().optional().describe("Only this element: a CSS selector or its visible text."),
+      id, width: z.number().optional().describe("Default 1280. Under 600 behaves like a phone."), height: z.number().optional(), theme: z.enum(["light", "dark"]).optional(), path: z.string().optional().describe("Another page of the same site, e.g. about.html."), slide: z.number().int().min(1).optional().describe("One slide of a deck, or one frame of a canvas, up close. Counts from 1."), as: z.enum(["viewer", "commenter", "contributor", "editor"]).optional().describe("See and use it as somebody else with this access. Never more than the person has."), each: z.boolean().optional().describe("One picture of every step side by side, instead of only the end."), full: z.boolean().optional().describe("The whole length of the page."), selector: z.string().optional().describe("Only this element: a CSS selector or its visible text."),
       steps: z.array(Step).max(20).optional().describe("Done in order first. Targets are CSS selectors or visible text. type also moves sliders, picks from a select and ticks boxes."),
       data: z.record(z.string(), z.array(z.record(z.string(), z.any())).max(500)).optional().describe('Records to pretend the page already holds, by collection: {"jobs": [{"name": "Bins", "done": true}]}. They replace what it stores, for this look only: the way to see it full, or late, or with awkwardly long names.'),
       run: z.string().optional().describe("JavaScript run in the page after the steps; await is fine. An expression's value comes back; in several statements, use return."), version: z.number().optional(), brand: z.string().optional().describe("See the page in another of the person's brands."),
     },
-    run: async (u, x) => {
+    run: async (u, x, { reads }) => {
       const { page, role } = await need(x.id, u, "viewer");
       limit(`look:${u.id}`, 30, 40);
-      const r = await look(page, atLeast(role, "editor") ? (x.version ?? page.live) : versionFor(page, role), { ...x, brand: x.brand ? (/^none$/i.test(x.brand) ? null : (await getBrand(u, x.brand)).id) : undefined } as any);
+      const r = await look(page, atLeast(role, "editor") ? (x.version ?? page.live) : versionFor(page, role), { id: u.id, role, reads }, { ...x, brand: x.brand ? (/^none$/i.test(x.brand) ? null : (await getBrand(u, x.brand)).id) : undefined } as any);
       const say = [...r.errors.map((e) => `Script error: ${e}`), ...r.blocked.map((b) => `Blocked: ${b}`), ...r.failed.map((f) => `Didn't load: ${f}`), ...r.audit.findings.filter((f) => f.level !== "note").map((f) => `${f.say}${f.where ? ` At: ${f.where.slice(0, 3).join("; ")}` : ""}`)];
-      return { text: [`${x.selector ? `"${x.selector}" on a ${r.width}px wide page` : r.long ? `The whole page: ${r.width}px wide, ${r.long.toLocaleString("en")}px long` : `${r.width}×${r.height}`}${x.theme ? `, ${x.theme}` : ""}${x.slide ? `, slide ${x.slide}` : ""}${x.as ? `, as a ${x.as}` : ""}.`, r.said.join("\n"), r.broke ? `run failed: ${r.broke}` : x.run && r.value !== undefined ? `Value: ${J(r.value)?.slice(0, 4000)}` : x.run && !/\breturn\b/.test(x.run) && /;\s*\S/.test(x.run) ? "The code ran and returned nothing. To see a value from several statements, end with return." : "", say.length ? say.map((s) => `- ${s}`).join("\n") : "No problems measured.", x.steps?.length || x.run ? "This was a rehearsal: nothing it saved reached the page's real data." : ""].filter(Boolean).join("\n\n"), images: [{ data: r.image, type: "image/jpeg" }] };
+      return { text: [`${x.selector ? `"${x.selector}" on a ${r.width}px wide page` : r.long ? `The whole page: ${r.width}px wide, ${r.long.toLocaleString("en")}px long` : `${r.width}×${r.height}`}${x.theme ? `, ${x.theme}` : ""}${x.slide ? `, slide ${x.slide}` : ""}${x.as ? `, as a ${x.as}` : ""}.`, r.said.join("\n"), r.broke ? `run failed: ${r.broke}` : x.run && r.value !== undefined ? `Value: ${J(r.value)?.slice(0, 4000)}` : x.run && !/\breturn\b/.test(x.run) && /;\s*\S/.test(x.run) ? "The code ran and returned nothing. To see a value from several statements, end with return." : "", say.length ? say.map((s) => `- ${s}`).join("\n") : "No problems measured.", r.held.length ? notSent(r.held) : "", x.steps?.length || x.run ? "This was a rehearsal: nothing it saved reached the page's real data." : ""].filter(Boolean).join("\n\n"), images: [{ data: r.image, type: "image/jpeg" }] };
     },
   }),
   tool({
@@ -210,15 +216,15 @@ export const TOOLS: Tool[] = [
     name: "export", title: "Export a page", reads: true,
     about: `Turns a page into a file and returns a link that works for a day. Formats: ${Object.entries(FORMATS).map(([k, v]) => `${k} (${v})`).join(", ")}.`,
     input: { id, format: z.enum(Object.keys(FORMATS) as [Format, ...Format[]]), path: z.string().optional().describe("Another page of the same site."), frame: z.union([z.string(), z.number()]).optional().describe('png: one frame of a canvas by name or number, or one slide. "all" gives every frame, a file each.'), selector: z.string().optional().describe("png: only this element."), width: z.number().optional().describe("png: with height, a picture of exactly that many pixels, e.g. 1080 by 1350."), height: z.number().optional() },
-    run: async (u, x) => {
+    run: async (u, x, { reads }) => {
       const { page, role } = await need(x.id, u, "editor");
       limit(`export:${u.id}`, 6, 12);
       if (x.format === "png" && x.frame === "all") {
-        const all = await exportFrames(page, versionFor(page, role), x.path), made = await Promise.all(all.map(async (e) => { const { hash } = await putBlob(e.body); await hold(exportsOn(Date.now()), [hash]); return { name: e.name, kb: Math.ceil(e.body.length / 1024), url: `${APP_URL}/file/${sign({ file: hash, name: e.name, type: e.type, exp: Date.now() + 86400_000 })}` }; }));
+        const all = await exportFrames(page, versionFor(page, role), { id: u.id, role, reads }, x.path), made = await Promise.all(all.map(async (e) => { const { hash, size } = await putBlob(e.body); await hold(exportsOn(Date.now()), [{ hash, size }]); return { name: e.name, kb: Math.ceil(e.body.length / 1024), url: `${APP_URL}/file/${sign({ file: hash, name: e.name, type: e.type, exp: Date.now() + 86400_000 })}` }; }));
         return { text: made.map((m) => `${m.name} (${m.kb} KB)\n${m.url}`).join("\n"), data: { files: made } };
       }
-      const e = await exportPage(page, versionFor(page, role), x.format as Format, { path: x.path, frame: x.frame, selector: x.selector, width: x.width, height: x.height, look: true }), sheets = e.type === "application/pdf" ? (e.sheets ?? (Buffer.from(e.body).toString("latin1").match(/\/Type\s*\/Page(?![\w])/g) ?? []).length) : 0, { hash } = await putBlob(e.body);
-      await hold(exportsOn(Date.now()), [hash]);
+      const e = await exportPage(page, versionFor(page, role), { id: u.id, role, reads }, x.format as Format, { path: x.path, frame: x.frame, selector: x.selector, width: x.width, height: x.height, look: true }), sheets = e.type === "application/pdf" ? (e.sheets ?? (Buffer.from(e.body).toString("latin1").match(/\/Type\s*\/Page(?![\w])/g) ?? []).length) : 0, { hash, size } = await putBlob(e.body);
+      await hold(exportsOn(Date.now()), [{ hash, size }]);
       const url = `${APP_URL}/file/${sign({ file: hash, name: e.name, type: e.type, exp: Date.now() + 86400_000 })}`;
       return { text: `${e.name} (${sheets ? `${sheets} page${sheets > 1 ? "s" : ""}, ` : ""}${Math.ceil(e.body.length / 1024)} KB)\n${url}`, data: { url, name: e.name }, images: e.look ? [{ data: e.look, type: "image/jpeg" }] : undefined };
     },
@@ -229,7 +235,7 @@ export const TOOLS: Tool[] = [
     input: { id, restore: z.boolean().optional() },
     run: async (u, x) => {
       const { page } = await need(x.id, u, "owner");
-      await q("update pages set deleted = ? where id = ?", [x.restore ? null : Date.now(), page.id]);
+      await q("update pages set deleted = ?, access_rev = access_rev + 1 where id = ?", [x.restore ? null : Date.now(), page.id]);
       if (!x.restore) await tell(page.id, "access");
       return { text: x.restore ? `"${page.title}" is back. ${pageUrl(page)}` : `"${page.title}" is in the trash. To bring it back: remove with restore: true.`, data: { id: page.id } };
     },

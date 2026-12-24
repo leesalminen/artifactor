@@ -16,7 +16,7 @@ export function serverFor(user: User, canWrite: boolean) {
     if (!canWrite && !t.reads) continue;
     s.registerTool(t.name, { title: t.title, description: t.about, inputSchema: z.object(t.input).strict(), annotations: { title: t.title, readOnlyHint: t.reads, destructiveHint: !!t.destroys, idempotentHint: t.reads, openWorldHint: t.name === "share" } }, async (x: any) => {
       try {
-        const a = await t.run(user, x);
+        const a = await t.run(user, x, { reads: !canWrite });
         return { content: [{ type: "text" as const, text: a.text }, ...(a.images ?? []).map((i) => ({ type: "image" as const, data: i.data.toString("base64"), mimeType: i.type }))], ...(a.data ? { _meta: { page: a.data } } : {}) };
       } catch (e) {
         if (!(e instanceof Oops)) console.error(`tool ${t.name}:`, e);

@@ -10,7 +10,7 @@ import { hub, J, one, platform, q } from "./platform.ts";
 import { getVersion, readText } from "./pages.ts";
 import { lay, press, sheetSize, sheetsOf } from "./paper.ts";
 import { withPage } from "./proof.ts";
-import { tweakAttrs, tweakCss } from "./serve.ts";
+import { tweakAttrs, tweakCss, type Actor } from "./serve.ts";
 import { escapeHtml, Oops } from "./util.ts";
 
 export const FORMATS = { html: "One HTML file that works offline", zip: "The source files", pdf: "PDF", png: "Picture", pptx: "PowerPoint, for decks", md: "Markdown", json: "The page's data" } as const;
@@ -19,7 +19,8 @@ export interface Export { name: string; type: string; body: Uint8Array; /** What
 /** For pictures: which page of a site, which frame of a canvas or slide of a deck, one element, or an exact size in pixels. */
 export interface Crop { path?: string; frame?: string | number; selector?: string; width?: number; height?: number; look?: boolean }
 
-export async function exportPage(p: Page, n: number, format: Format, crop: Crop = {}): Promise<Export> {
+/** What it holds is what `who` may see. */
+export async function exportPage(p: Page, n: number, who: Actor, format: Format, crop: Crop = {}): Promise<Export> {
   const plain = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "").slice(0, 60);
   // A part or a size is in the name, so several pictures of one page don't land on top of each other.
   const name = [plain(p.title) || "page", ...(format === "png" ? [crop.path?.replace(/\.html?$/, ""), crop.frame, crop.selector, crop.width && crop.height && `${crop.width}x${crop.height}`] : []).filter((x) => x !== undefined && x !== 0).map((x) => plain(String(x)))].filter(Boolean).join("-");
@@ -35,32 +36,31 @@ export async function exportPage(p: Page, n: number, format: Format, crop: Crop 
     }
     case "json": {
       const data: Record<string, unknown[]> = {};
-      const who = { id: p.owner_id, role: "owner" as const };
       for (const c of await hub(p.id).collections()) { const r = await hub(p.id).query(who, { collection: c.collection, limit: 2000 }); if (r.ok) data[c.collection] = r.value; }
       return out("json", "application/json", JSON.stringify(data, null, 2));
     }
     case "md": return out("md", "text/markdown; charset=utf-8", markdown(await readText(v.files, "index.html"), p.title));
-    case "png": case "pdf": case "pptx": return shoot(p, n, format, out, crop, Object.keys(v.files));
+    case "png": case "pdf": case "pptx": return shoot(p, n, who, format, out, crop, Object.keys(v.files));
   }
   throw new Oops(400, "bad_format", `Export as one of: ${Object.keys(FORMATS).join(", ")}.`);
 }
 
 /** Every frame of a canvas, or every slide, as a picture of its own. */
-export async function exportFrames(p: Page, n: number, path?: string): Promise<Export[]> {
-  const names = await withPage(p, n, { width: 1280, height: 900, scale: 1, file: path }, (tab) => tab.evaluate(`(()=>{const c=document.querySelector("af-canvas"),d=document.querySelector("af-deck");return c?[...c.querySelectorAll("af-frame")].map((f,i)=>f.getAttribute("name")||String(i+1)):d&&d.slides?Array.from(d.slides,(_,i)=>i+1):[]})()`)) as (string | number)[];
+export async function exportFrames(p: Page, n: number, who: Actor, path?: string): Promise<Export[]> {
+  const names = await withPage(p, n, who, { width: 1280, height: 900, scale: 1, file: path }, (tab) => tab.evaluate(`(()=>{const c=document.querySelector("af-canvas"),d=document.querySelector("af-deck");return c?[...c.querySelectorAll("af-frame")].map((f,i)=>f.getAttribute("name")||String(i+1)):d&&d.slides?Array.from(d.slides,(_,i)=>i+1):[]})()`)) as (string | number)[];
   if (!names.length) throw new Oops(422, "no_frames", "This page has no frames or slides to take pictures of.");
   if (names.length > 40) throw new Oops(422, "too_many", `That's ${names.length} pictures. Ask for them one at a time with "frame", or export the page as pdf.`);
   // Two frames with one name are told apart by their place.
-  const out: Export[] = []; for (const [i, name] of names.entries()) { const e = await exportPage(p, n, "png", { frame: typeof name === "string" && names.indexOf(name) !== i ? i + 1 : name, path }); out.push(e); }
+  const out: Export[] = []; for (const [i, name] of names.entries()) { const e = await exportPage(p, n, who, "png", { frame: typeof name === "string" && names.indexOf(name) !== i ? i + 1 : name, path }); out.push(e); }
   return out;
 }
 
-async function shoot(p: Page, n: number, format: "png" | "pdf" | "pptx", out: (ext: string, type: string, b: Uint8Array) => Export, o: Crop, files: string[]): Promise<Export> {
+async function shoot(p: Page, n: number, who: Actor, format: "png" | "pdf" | "pptx", out: (ext: string, type: string, b: Uint8Array) => Export, o: Crop, files: string[]): Promise<Export> {
   const file = o.path ? [o.path, `${o.path}.html`, `${o.path}/index.html`].map((f) => f.replace(/^\/+/, "")).find((f) => files.includes(f)) : undefined;
   if (o.path && !file) throw new Oops(404, "no_file", `This site has no "${o.path}". Its pages: ${files.filter((f) => /\.html?$/.test(f)).join(", ")}.`);
   // Asked for a size, the picture has exactly that many pixels. Otherwise it's twice as sharp as the screen.
   const exact = format === "png" && !!(o.width && o.height), side = (n: number | undefined, or: number) => Math.min(4000, Math.max(100, Math.round(n ?? or)));
-  return withPage(p, n, { width: format === "png" ? side(o.width, 1440) : 1280, height: format === "png" ? side(o.height, 900) : 900, scale: format === "png" && !exact ? 2 : 1, file }, async (tab, ctxOf) => {
+  return withPage(p, n, who, { width: format === "png" ? side(o.width, 1440) : 1280, height: format === "png" ? side(o.height, 900) : 900, scale: format === "png" && !exact ? 2 : 1, file }, async (tab, ctxOf) => {
     const deck = (await tab.evaluate(`(()=>{const d=document.querySelector("af-deck");return d&&d.slides?d.slides.length:0})()`)) as number;
     if (format === "png") {
       const png = (b: Buffer) => out("png", "image/png", b), fail = (what: string) => { throw new Oops(422, "not_found_on_page", what); };
@@ -125,7 +125,7 @@ async function standalone(p: Page, n: number): Promise<string> {
   async function local(ref: string, dir = ""): Promise<string | null> {
     if (/^(data:|https?:|blob:|#|mailto:|tel:|javascript:)/i.test(ref)) return null;
     const up = ref.match(/_blob\/([a-z0-9.]+)$/)?.[1];
-    if (up) { const u = await one("select * from uploads where id = ? or id = ?", [up, `${p.id}.${up}`]); return u ? dataUri(u.hash, u.type) : null; }
+    if (up) { const u = await one("select * from uploads where (id = ? and (page_id = ? or brand_id is not null)) or id = ?", [up, p.id, `${p.id}.${up}`]); return u ? dataUri(u.hash, u.type) : null; }
     const path = new URL(ref, `http://x/${dir}`).pathname.slice(1), f = v.files[decodeURIComponent(path)];
     return f ? dataUri(f.hash, f.type) : null;
   }

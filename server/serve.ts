@@ -1,5 +1,6 @@
 import { APP_ORIGIN, APP_URL, CONTENT_HOST, contentOrigin } from "./config.ts";
-import type { Page } from "./access.ts";
+import { lesser, linkEnds, lockMark, roleOf, type Page, type Role } from "./access.ts";
+import type { User } from "./auth.ts";
 import { getBlob } from "./blobs.ts";
 import { brandCss } from "./brands.ts";
 import { lookCss } from "./craft.ts";
@@ -17,13 +18,32 @@ import { SPECIMEN } from "./specimen.ts";
  * keeps relative links working and needs no third-party cookies.
  */
 type Mode = "view" | "edit" | "proof" | "embed";
-export interface ContentToken { a: string; v: number; m: Mode; b?: string | null; u?: string; exp: number }
+export interface ContentToken { a: string; v: number; m: Mode; b?: string | null; /** The page's access_rev. */ r?: number; /** What whoever got it may do here. */ o?: Role; /** They asked with a token that can only read. */ q?: 1; by?: Actor & { lock?: string }; exp: number }
+/** Whose access the proofing browser has: the person who asked for it, never more. With `as`, it's a stranger with at most that role. */
+export interface Actor { id: string; role: Role; as?: Role; /** They asked with a token that can only read. */ reads?: boolean }
 
-export function contentUrl(p: Pick<Page, "id" | "brand_id">, v: number, mode: Mode, opts: { hours?: number; brand?: string | null; user?: string } = {}) {
+/** `role` is what the person it's for may do here. */
+export function contentUrl(p: Page, v: number, mode: Exclude<Mode, "proof">, role: Role, brand = p.brand_id, reads = false) {
   // Rounded expiry gives repeat views the same URL, so the browser cache works.
-  const span = (opts.hours ?? 12) * 3600_000;
-  const exp = Math.ceil(Date.now() / span) * span + span;
-  return `${contentOrigin(p.id)}/~${sign({ a: p.id, v, m: mode, b: opts.brand === undefined ? p.brand_id : opts.brand, u: opts.user, exp } satisfies ContentToken)}/`;
+  const span = 12 * 3600_000, exp = Math.min(Math.ceil(Date.now() / span) * span + span, linkEnds(p, role) ?? Infinity);
+  return addressOf({ a: p.id, v, m: mode, b: brand, r: p.access_rev, o: role, ...(reads ? { q: 1 as const } : {}), exp });
+}
+/** For our own browser. The page's code can read this address too, so it ends soon, and what it opens is checked against the person's access each time. */
+export const proofUrl = (p: Page, v: number, by: Actor, brand: string | null) => addressOf({ a: p.id, v, m: "proof", b: brand, by: { ...by, lock: lockMark(p) }, exp: Date.now() + 15 * 60_000 });
+const addressOf = (t: ContentToken) => `${contentOrigin(t.a)}/~${sign(t)}/`;
+
+/** Whether a token still opens its page. A proof's also says whose eyes it has. */
+async function admit(id: string, token: string | undefined): Promise<{ t: ContentToken; who?: { id: string; role: Role; reads?: boolean } } | null> {
+  const t = token ? unsign<ContentToken>(token) : null;
+  if (!t || t.a !== id) return null;
+  const p = await one<Page>("select * from pages where id = ?", [id]);
+  if (!p || (p.ends && p.ends < Date.now())) return null;
+  if (t.m !== "proof") return t.r === p.access_rev ? { t } : null;
+  // Sharing can change while a proof runs, and that shouldn't spoil it, so it goes by the person instead of the number.
+  const user = t.by && (await one<User>("select * from users where id = ?", [t.by.id]));
+  if (!user) return null;
+  const role = lesser((await roleOf(p, user, undefined, t.by!.lock === lockMark(p))).role, t.by!.role);
+  return role === "none" ? null : { t, who: { ...(t.by!.as ? { id: "visitor", role: lesser(role, t.by!.as) } : { id: user.id, role }), reads: t.by!.reads } };
 }
 
 const CDNS = ["https://cdnjs.cloudflare.com", "https://cdn.jsdelivr.net", "https://unpkg.com", "https://esm.sh", "https://cdn.tailwindcss.com", "https://code.jquery.com", "https://cdn.plot.ly", "https://ga.jspm.io"];
@@ -59,6 +79,8 @@ export async function cachedVersion(id: string, n: number) {
   return v;
 }
 
+/** Marks a call that was refused because of the check itself, so that it isn't reported as the page's fault. */
+export const HELD = "x-af-held";
 const text = (status: number, body: string) => new Response(body, { status, headers: { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" } });
 const go = (to: string) => new Response(null, { status: 302, headers: { location: to, "cache-control": "no-store" } });
 const FOREVER = "public, max-age=31536000, immutable";
@@ -71,16 +93,17 @@ export async function serveContent(req: Request, host: string): Promise<Response
   // Calls a page makes back to us: proxied APIs, and database reads while it is being proofed.
   const call = path.match(/^\/~([^/]+)\/_(api|op)(?:\/(.*))?$/);
   if (call) {
-    const t = unsign<ContentToken>(call[1]);
-    if (!t || t.a !== id) return text(403, "This link has expired. Reload the page.");
+    const ok = await admit(id, call[1]);
+    if (!ok) return text(403, "This link has expired. Reload the page.");
+    const { t, who } = ok;
     try {
       const v = await cachedVersion(id, t.v);
-      if (call[2] === "api") return await proxy(req, id, v.manifest, call[3] ?? "", url.search);
-      if (t.m !== "proof" || req.method !== "POST") return text(405, "Not here.");
+      if (call[2] === "api") return await proxy(req, id, v.manifest, call[3] ?? "", url.search, who ? { role: who.role, check: true, reads: who.reads } : { role: t.o ?? "viewer", reads: !!t.q });
+      if (!who || req.method !== "POST") return text(405, "Not here.");
       const { op, x } = (await req.json()) as { op: string; x: any };
-      return Response.json({ ok: 1, r: (await pageOp({ pageId: id, userId: t.u!, role: "owner", manifest: v.manifest, readOnly: true }, op, x)) ?? null });
+      return Response.json({ ok: 1, r: (await pageOp({ pageId: id, userId: who.id, role: who.role, manifest: v.manifest, readOnly: true }, op, x)) ?? null });
     } catch (e) {
-      if (e instanceof Oops) return Response.json({ ok: 0, code: e.code, message: e.message }, { status: call[2] === "api" ? e.status : 200 });
+      if (e instanceof Oops) return Response.json({ ok: 0, code: e.code, message: e.message }, { status: call[2] === "api" ? e.status : 200, headers: /^(only_checking|read_only)$/.test(e.code) ? { [HELD]: "1" } : {} });
       throw e;
     }
   }
@@ -106,7 +129,9 @@ export async function serveContent(req: Request, host: string): Promise<Response
   const up = path.match(/(?:^|\/)_blob\/([a-z0-9.]+)$/);
   if (up) {
     const row = await one("select * from uploads where (id = ? and (page_id = ? or brand_id is not null)) or id = ?", [up[1], id, `${id}.${up[1]}`]);
-    return row ? sendFile(req, row.hash, row.type, FOREVER, { "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox" }) : text(404, "No such upload.");
+    // Pages write these addresses down, so they stay the same for good and carry no token. The one in the asking page's own address is used.
+    const open = row && (row.page_id === null || (await admit(id, path.match(/^\/~([^/]+)\//)?.[1] ?? req.headers.get("referer")?.match(/^https?:\/\/[^/]+\/~([^/]+)\//)?.[1])));
+    return open ? sendFile(req, row.hash, row.type, row.page_id === null ? FOREVER : "private, no-cache", { "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox" }) : text(404, "No such upload.");
   }
 
   const m = path.match(/^\/~([^/]+)\/(.*)$/);
@@ -115,9 +140,10 @@ export async function serveContent(req: Request, host: string): Promise<Response
     const from = req.headers.get("referer")?.match(/\/~[^/]+\//)?.[0];
     return go(from && path !== "/" ? from + path.slice(1) + url.search : `${APP_URL}/a/${id}`);
   }
-  const t = unsign<ContentToken>(m[1]);
+  const ok = await admit(id, m[1]), t = ok?.t;
+  if (!t && unsign<ContentToken>(m[1])?.m === "proof") return text(403, "This proof has ended.");
   // Opened outside a frame, a page belongs in its viewer, where the address bar shows who serves it.
-  if (!t || t.a !== id || (req.headers.get("sec-fetch-dest") === "document" && t.m !== "proof")) return go(`${APP_URL}/a/${id}`);
+  if (!t || (req.headers.get("sec-fetch-dest") === "document" && t.m !== "proof")) return go(`${APP_URL}/a/${id}`);
 
   const v = await cachedVersion(id, t.v);
   let file = m[2] || "index.html", status = 200;

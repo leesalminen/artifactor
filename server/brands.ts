@@ -1,10 +1,11 @@
 import { z } from "zod";
-import type { User } from "./auth.ts";
+import { mayMake, type User } from "./auth.ts";
 import { contrast, distance, parseColor, toHex, type Rgb } from "./color.ts";
-import { getBlob, hold, putBlob } from "./blobs.ts";
+import { getBlob, keep as store, release } from "./blobs.ts";
+import { LIMITS } from "./config.ts";
 import { batch, J, one, platform, q } from "./platform.ts";
 import { COLOR_TOKENS, complete, counterpart, declare, SERIES, themed, type ColorToken, type Palette } from "./tokens.ts";
-import { newId, notFound, Oops } from "./util.ts";
+import { limit, newId, notFound, Oops, sha256 } from "./util.ts";
 
 /** A brand is data: a few colours, two or three fonts, some shape, and words. Everything a page needs is compiled from it. */
 const Color = z.string().max(80).refine((s) => !!parseColor(s), "isn't a colour I can read (use hex, rgb, hsl or oklch)").transform((s) => toHex(parseColor(s)!));
@@ -57,9 +58,15 @@ export async function getBrand(u: User, ref: string): Promise<Brand> {
 }
 export const brandById = async (id: string): Promise<Brand | null> => { const r = await one("select * from brands where id = ?", [id]); return r ? parse(r) : null; };
 
+async function mayAdd(u: User) {
+  mayMake(u);
+  if (u.guest && (await one<{ n: number }>("select count(*) n from brands where owner_id = ?", [u.id]))!.n >= LIMITS.guestPages) throw new Oops(402, "guest_limit", `A guest workspace holds ${LIMITS.guestPages} brands. Sign in with an email to keep going; everything here comes with you.`);
+}
 export async function saveBrand(u: User, input: { id?: string; name?: string; spec?: unknown; isDefault?: boolean }): Promise<Brand> {
   const now = Date.now();
   let id = input.id;
+  limit(`brand:${u.id}`, 60, 120);
+  if (!id) await mayAdd(u);
   if (input.spec !== undefined) {
     const got = BrandSpec.safeParse(input.spec);
     if (!got.success) throw new Oops(422, "bad_brand", got.error.issues.map((i) => `${i.path.join(".") || "The brand"}: ${i.message}`).join("; "));
@@ -89,7 +96,8 @@ export async function saveBrand(u: User, input: { id?: string; name?: string; sp
 }
 export async function deleteBrand(u: User, ref: string) {
   const b = await getBrand(u, ref);
-  await batch([["update pages set brand_id = null where brand_id = ?", [b.id]], ["delete from brand_revs where brand_id = ?", [b.id]], ["delete from brands where id = ?", [b.id]]]);
+  await batch([["update pages set brand_id = null where brand_id = ?", [b.id]], ["delete from brand_revs where brand_id = ?", [b.id]], ["delete from uploads where brand_id = ?", [b.id]], ["delete from brands where id = ?", [b.id]]]);
+  await release(`brand:${b.id}`);
 }
 
 // ---- Fonts --------------------------------------------------------------------------------------
@@ -384,10 +392,12 @@ async function cutOut(page: any): Promise<Site["logo"]> {
 }
 /** Reads a site and keeps the result, with its logo and picture. What the owner wrote or chose by hand stays. */
 export async function brandFromSite(u: User, address: string, o: { id?: string; name?: string; isDefault?: boolean } = {}): Promise<{ brand: Brand; look?: Buffer; words: string }> {
-  const s = await readSite(address), had = o.id ? await getBrand(u, o.id) : null;
+  const had = o.id ? await getBrand(u, o.id) : null;
+  if (!had) await mayAdd(u);
+  const s = await readSite(address);
   const keep = had ? { voice: had.spec.voice, rules: had.spec.rules, avoid: had.spec.avoid, ...(had.spec.logo && !had.spec.look ? { logo: had.spec.logo, logoDark: had.spec.logoDark } : {}) } : {};
   let b = await saveBrand(u, { id: had?.id, name: o.name ?? (had ? undefined : s.name), spec: { ...s.spec, ...keep }, ...(had ? {} : { isDefault: o.isDefault }) });
-  const add = async (bytes: Buffer | undefined, name: string, type: string) => { if (!bytes) return; const { hash, size } = await putBlob(bytes), id = newId(16); await hold(`brand:${b.id}`, [hash]); await q("insert into uploads (id, page_id, brand_id, hash, type, name, size, author_id, made) values (?,?,?,?,?,?,?,?,?)", [id, null, b.id, hash, type, name, size, u.id, Date.now()]); return id; };
+  const add = async (bytes: Buffer | undefined, name: string, type: string) => { if (!bytes) return; const hash = sha256(bytes), size = bytes.length, id = newId(16); await store(`brand:${b.id}`, u.id, [{ hash, size, bytes }]); await q("insert into uploads (id, page_id, brand_id, hash, type, name, size, author_id, made) values (?,?,?,?,?,?,?,?,?)", [id, null, b.id, hash, type, name, size, u.id, Date.now()]); return id; };
   const [logo, look] = [await add(s.logo?.png, "logo.png", "image/png"), await add(s.look, "site.jpg", "image/jpeg")];
   const more = { ...(logo && !b.spec.logo ? { logo } : {}), ...(look ? { look } : {}) };
   if (Object.keys(more).length) b = await saveBrand(u, { id: b.id, spec: { ...b.spec, ...more } });

@@ -1,7 +1,7 @@
 import { randomInt } from "node:crypto";
 import type { Context } from "hono";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
-import { ADMIN_EMAILS, APP_URL, PRODUCT, SIGNUPS } from "./config.ts";
+import { ADMIN_EMAILS, ANONYMOUS, APP_URL, PRODUCT, SIGNUPS } from "./config.ts";
 import { batch, one, platform, q } from "./platform.ts";
 import { limit, newId, Oops, secretToken, sha256 } from "./util.ts";
 
@@ -47,6 +47,11 @@ export async function visitor(c: Context): Promise<User> {
   const guest = await createGuest();
   await startSession(c, guest.id);
   return guest;
+}
+
+/** Asked wherever something new is made, not where people come in: a visitor gets an identity in many ways. Adding to someone else's shared page is up to its owner. */
+export function mayMake(u: User) {
+  if (u.guest && !ANONYMOUS) throw new Oops(401, "signed_out", "This server needs an account. Sign in with your email first.");
 }
 
 export interface Token { id: string; user_id: string; scope: string; kind: string; name: string; resource: string | null; used: number | null }
@@ -107,7 +112,7 @@ export async function verifyCode(address: string, code: string, current: User | 
   const admin = Number(ADMIN_EMAILS.includes(email));
   const known = await one<User>("select * from users where email = ?", [email]);
   if (known) {
-    if (current?.guest && current.id !== known.id) await absorb(current.id, known.id);
+    if (current?.guest && current.id !== known.id) await absorb(current.id, known.id, true);
     return known;
   }
   if (current?.guest) {
@@ -118,13 +123,15 @@ export async function verifyCode(address: string, code: string, current: User | 
 }
 const nameFrom = (email: string) => email.split("@")[0].split(/[._+-]/).filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join(" ") || "Someone";
 
-/** Moves everything a guest made into an account, and removes the guest. */
-export async function absorb(from: string, to: string) {
+/** Moves everything a guest made into an account, and removes the guest. `same`: they are one person, so what they allowed stays allowed. A claimed page was written by someone else and has to ask again. */
+export async function absorb(from: string, to: string, same = false) {
   await batch([
     ["update pages set owner_id = ?, ends = null where owner_id = ?", [to, from]],
+    ["update versions set proof = json_set(proof, '$.by', ?) where json_extract(proof, '$.by') = ? and page_id in (select id from pages where owner_id = ?)", [to, from, to]],
     ["update brands set owner_id = ?, is_default = 0 where owner_id = ?", [to, from]],
     ["update or ignore secrets set user_id = ? where user_id = ?", [to, from]],
     ["update tokens set user_id = ? where user_id = ?", [to, from]],
+    same ? ["update or ignore route_oks set owner_id = ? where owner_id = ?", [to, from]] : ["delete from route_oks where owner_id = ?", [from]],
     ...["threads", "comments", "uploads", "versions"].map((t): [string, unknown[]] => [`update ${t} set author_id = ? where author_id = ?`, [to, from]]),
     ["delete from sessions where user_id = ?", [from]],
     ["delete from users where id = ?", [from]],

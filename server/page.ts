@@ -33,6 +33,7 @@ export const Step = z.object({
   reload: z.boolean().optional().describe("Load the page again, to check that what was entered is still there."), wait: z.number().optional().describe("Milliseconds."),
 });
 const SCREEN = 'should be JavaScript in a string, one step, or a list of either, e.g. [{"click": "Start"}, {"wait": 500}, "score = 90"]. A step is click, hover, type {into, text}, press, drag {from, to}, hold (with for), scroll, wait or reload';
+const Method = z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]), Who = z.enum(["viewer", "contributor", "editor", "owner"]);
 export const Manifest = z.strictObject({
   db: z.record(z.string().regex(/^(\*|[\w][\w\-./]{0,120})$/), Rule).optional(),
   connect: z.array(Host).max(12).optional(),
@@ -41,7 +42,9 @@ export const Manifest = z.strictObject({
   api: z.record(z.string().regex(/^[\w-]{1,60}$/), z.strictObject({
     url: z.string().url().startsWith("https://"),
     headers: z.record(z.string(), z.string().max(500)).optional(),
-    methods: z.array(z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"])).optional(),
+    methods: z.array(Method).optional(),
+    /** Who may call it: one level for everything, or one per method. Like records, viewers read and contributors write unless it says otherwise. */
+    role: z.union([Who, z.partialRecord(Method, Who)]).optional(),
     cache: z.number().min(0).max(86400).optional(),
     perMinute: z.number().min(1).max(600).optional(),
   })).optional(),
@@ -67,12 +70,12 @@ export const textOf = (n: T.Node): string => ("value" in n && n.nodeName === "#t
 
 export interface PageInfo {
   title?: string; description?: string; manifest: Manifest; manifestSpan?: [number, number];
-  headAt: number; hasViewport: boolean; hasDoctype: boolean; usesClaude: boolean; look?: string; kits: string[]; hosts: string[]; asksSecrets: boolean; emoji: number;
+  headAt: number; hasViewport: boolean; hasDoctype: boolean; usesClaude: boolean; look?: string; kits: string[]; hosts: string[]; emoji: number;
 }
 
 export function readPage(html: string): PageInfo {
   const doc = parse(html, { sourceCodeLocationInfo: true });
-  const info: PageInfo = { manifest: {}, headAt: 0, hasViewport: false, hasDoctype: /^\s*(<!--[\s\S]*?-->\s*)*<!doctype html/i.test(html), usesClaude: /\bclaude\s*(\?\.|\.)\s*(use|complete|hot)\b/.test(html), kits: [], hosts: [], asksSecrets: false, emoji: 0 };
+  const info: PageInfo = { manifest: {}, headAt: 0, hasViewport: false, hasDoctype: /^\s*(<!--[\s\S]*?-->\s*)*<!doctype html/i.test(html), usesClaude: /\bclaude\s*(\?\.|\.)\s*(use|complete|hot)\b/.test(html), kits: [], hosts: [], emoji: 0 };
   const hosts = new Set<string>();
   const kits = new Set<string>();
   for (const el of walk(doc)) {
@@ -86,7 +89,6 @@ export function readPage(html: string): PageInfo {
     if (el.tagName === "title" && !info.title && el.namespaceURI.endsWith("xhtml")) info.title = textOf(el).trim().slice(0, 200) || undefined;
     if (el.tagName === "meta" && attr(el, "name") === "viewport") info.hasViewport = true;
     if (el.tagName === "meta" && attr(el, "name") === "description") info.description = attr(el, "content")?.slice(0, 400);
-    if (el.tagName === "input" && (attr(el, "type") === "password" || /cc-|one-time-code|password/.test(attr(el, "autocomplete") ?? ""))) info.asksSecrets = true;
     if (el.tagName === "script" && attr(el, "id") === MANIFEST_ID) {
       const raw = textOf(el);
       if (loc?.startTag && loc.endTag) info.manifestSpan = [loc.startTag.endOffset, loc.endTag.startOffset];
@@ -104,6 +106,15 @@ export function readPage(html: string): PageInfo {
   info.hosts = [...hosts];
   info.kits = [...kits];
   return info;
+}
+
+/**
+ * Whether the markup has a password, one-time code or card number field. It reads what's written, not what runs:
+ * a script can still add such a field, or ask in a plain one. It stops the ordinary case; reports handle the rest.
+ */
+export function asksSecrets(markup: string): boolean {
+  for (const el of walk(parse(markup))) if (el.tagName === "input" && (/^\s*password\s*$/i.test(attr(el, "type") ?? "") || /cc-|one-time-code|password/i.test(attr(el, "autocomplete") ?? ""))) return true;
+  return false;
 }
 
 /** Marks each element whose text sits directly in the source, so it can be edited in place and written back exactly. */

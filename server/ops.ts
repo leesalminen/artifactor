@@ -1,5 +1,6 @@
 import { atLeast, type Role } from "./access.ts";
 import type { User } from "./auth.ts";
+import { letGo } from "./blobs.ts";
 import { unwrap, type Person, type Who } from "./hub.ts";
 import type { Manifest } from "./page.ts";
 import { publish } from "./pages.ts";
@@ -17,7 +18,7 @@ export async function people(ids: string[]): Promise<Record<string, Person>> {
   return Object.fromEntries(rows.map((u) => [u.id, person(u)]));
 }
 
-export interface Caller { pageId: string; userId: string; role: Role; manifest: Manifest; readOnly?: boolean }
+export interface Caller { pageId: string; userId: string; role: Role; manifest: Manifest; readOnly?: boolean; unlock?: string }
 
 /** Pages written elsewhere may still try, so they get an answer they can show. */
 const NO_MODEL = "This server has no AI model, so pages can't ask one.";
@@ -32,13 +33,13 @@ export async function pageOp(c: Caller, op: string, x: any): Promise<unknown> {
     case "db.write": mutating(); return unwrap(await hub(c.pageId).write(who, x.writes));
     case "db.unsub": case "room.state": case "room.send": case "room.leave": return null;
     case "room.join": { const u = await one<User>("select * from users where id = ?", [c.userId]); return { self: "me", peers: [{ id: "me", user: u ? person(u) : null, state: null }] }; }
-    case "me": { const u = (await one<User>("select * from users where id = ?", [c.userId]))!; return { ...person(u), role: c.role, can: abilities(c.role) }; }
+    case "me": { const u = await one<User>("select * from users where id = ?", [c.userId]); return { ...person(u ?? { id: c.userId, name: "Visitor", guest: 1 } as any), role: c.role, can: abilities(c.role) }; }
     case "people": return people(x.ids);
     case "ai.ask": throw new Oops(503, "no_model", NO_MODEL);
     case "publish": {
       mutating();
       const u = (await one<User>("select * from users where id = ?", [c.userId]))!;
-      return { version: (await publish(u, { id: c.pageId, files: { "index.html": String(x.html) }, base: x.base, via: "page", note: x.note ?? "Saved from the page" })).version.n };
+      return { version: (await publish(u, { id: c.pageId, files: { "index.html": String(x.html) }, base: x.base, via: "page", unlock: c.unlock, note: x.note ?? "Saved from the page" })).version.n };
     }
     case "files.list": {
       if (!atLeast(c.role, "contributor")) throw new Oops(403, "not_allowed", "Only contributors can list uploads.");
@@ -48,7 +49,7 @@ export async function pageOp(c: Caller, op: string, x: any): Promise<unknown> {
     case "files.remove": {
       mutating();
       const all = atLeast(c.role, "editor");
-      await q(`delete from uploads where page_id = ? and id = ? ${all ? "" : "and author_id = ?"}`, [c.pageId, `${c.pageId}.${x.id}`, ...(all ? [] : [c.userId])]);
+      await letGo(c.pageId, (await q<{ hash: string }>(`delete from uploads where page_id = ? and id = ? ${all ? "" : "and author_id = ?"} returning hash`, [c.pageId, `${c.pageId}.${x.id}`, ...(all ? [] : [c.userId])])).map((r) => r.hash));
       return null;
     }
     default: throw new Oops(400, "unknown_op", `Unknown operation "${op}".`);

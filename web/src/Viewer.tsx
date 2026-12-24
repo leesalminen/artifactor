@@ -105,7 +105,8 @@ export function Viewer({ id, embed }: { id: string; embed?: boolean }) {
         {own ? <Button look="solid" icon={p?.visibility === "private" ? "lock" : p?.visibility === "public" ? "globe" : "link"} onClick={() => setDialog("share")}>Share</Button> : info && me?.guest !== false && <Link to={`/signin?next=/a/${p!.id}`} className="btn line">Sign in</Link>}
       </div>
     </header>}
-    {!embed && p?.ends && <div className="strip">This page disappears {new Date(p.ends).toLocaleString("en", { weekday: "long", hour: "numeric", minute: "2-digit" })}. {own ? <Link to={`/signin?next=/a/${p.id}`}>Add your email to keep it</Link> : "Whoever has its claim link can keep it."}</div>}
+    {!embed && !preview && !editing && !!info?.asks.length && <Asks info={info} busy={busy} yes={() => run(async () => { await api(`/pages/${p!.id}/routes`, { allow: info.asks.map((a) => a.mark) }); }, "Allowed").finally(() => load({ swap: true }))} />}
+    {!embed && p?.ends && !info?.asks.length && <div className="strip">This page disappears {new Date(p.ends).toLocaleString("en", { weekday: "long", hour: "numeric", minute: "2-digit" })}. {own ? <Link to={`/signin?next=/a/${p.id}`}>Add your email to keep it</Link> : "Whoever has its claim link can keep it."}</div>}
     {preview && info && <div className="strip">You're looking at version {preview}. <button className="linkish" onClick={() => run(async () => { await api(`/pages/${p!.id}/restore`, { n: preview }); setPreview(null); await load({ swap: true }); }, `Version ${preview} is live again`)}>Make it live</button> <button className="linkish" onClick={() => look(null)}>Back to the newest</button></div>}
     {editing && <div className="strip">Double-click any text to change it. Enter saves, Escape cancels. <button className="linkish" onClick={() => setEdit(false)}>Done</button></div>}
     {picking && <div className="strip">Click the part you mean. <button className="linkish" onClick={pick}>Cancel</button></div>}
@@ -125,6 +126,12 @@ export function Viewer({ id, embed }: { id: string; embed?: boolean }) {
     {busy && <div className="progress" />}
     {embed && info && <a className="ebar" href={info.page.url} target="_blank" rel="noreferrer"><Mark size={18} />{info.page.title}</a>}
   </div>;
+}
+
+/** The page itself can't press this: it runs in a frame on another site. */
+function Asks({ info, busy, yes }: { info: Opened; busy: boolean; yes: () => void }) {
+  const who: Record<string, string> = { viewer: "anyone who can open it", contributor: "people who can add to it", editor: "editors", owner: "you" };
+  return <div className="strip asks">This page asks to use {info.asks.length > 1 ? "your keys" : "a key of yours"}. {info.asks.map((a) => <span key={a.mark}><b>{a.keys.join(", ")}</b> at <code>{a.url}</code> ({a.uses.map((u) => `${u.method} by ${who[u.role]}`).join(", ")}). </span>)}Editors can change what the page does with it. <button className="linkish" disabled={busy} onClick={yes}>Allow</button></div>;
 }
 
 function Title({ title, edit, save }: { title: string; edit: boolean; save: (t: string) => void }) {

@@ -78,6 +78,16 @@ docker compose stop && docker compose cp artifactor:/data ./backup && docker com
 
 Keep the copy private. It holds the secret that unlocks saved API keys.
 
+## What sharing does and doesn't stop
+
+- Changing who can open a page ends every address handed out for it: its content, its uploads and its pictures. People who still have access get new ones by themselves. What someone already downloaded, and export links (they last a day), stay with them.
+- An upload opens for the page it belongs to, which is known by the `Referer` header. A page that sets its own `no-referrer` policy won't show its uploads.
+- A page with a password, one-time code or card number field can't be shared by link. Every HTML, SVG and XML file of each version is read for such fields, but not run: a script can still add one later, or ask in a plain text field. It stops the ordinary case and isn't a phishing filter, so handle the reports people send.
+- An API route that uses a saved key works only once the page's owner has allowed that exact route: by publishing it themselves, or with the button they get when an editor adds or changes one. A copy by someone else, or a claimed page, asks again. Viewers can call `GET` and contributors the rest, unless the route's `role` says otherwise.
+- Allowing a route is trusting the page's editors with it. They write the code that calls it, and that code also runs when the owner has the page open.
+- A token that can only read never makes a page use a key, and checking a page sends nothing but `GET`.
+- An API route's answer can be up to 5 MB, and a server runs at most 24 outside requests at once, 6 for one page.
+
 ## Updating
 
 ```sh

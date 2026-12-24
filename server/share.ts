@@ -2,8 +2,7 @@ import { need, RANK, roleOf, tell, type Page, type Role } from "./access.ts";
 import type { User } from "./auth.ts";
 import { APP_URL, PRODUCT } from "./config.ts";
 import { batch, defer, one, platform, q } from "./platform.ts";
-import { getVersion, readText } from "./pages.ts";
-import { readPage } from "./page.ts";
+import { getVersion, safeToShare } from "./pages.ts";
 import { limit, Oops, seal } from "./util.ts";
 
 const ROLES = ["viewer", "commenter", "contributor", "editor"];
@@ -12,20 +11,18 @@ export interface ShareInput {
   invite?: { email: string; role?: string }[]; remove?: string[]; message?: string;
 }
 
-/** A page that asks for passwords or card numbers can't be handed to strangers: that's what a phishing page is. */
-export async function safeToShare(p: Page, n = p.pinned ?? p.live) {
-  const v = await getVersion(p.id, n);
-  for (const path of Object.keys(v.files).filter((f) => f.endsWith(".html")).slice(0, 40))
-    if (readPage(await readText(v.files, path)).asksSecrets) throw new Oops(422, "asks_secrets", "This page has a password or card number field, so it can only be shared with people you name. Remove the field to share it by link.");
-}
-
 export async function share(user: User, ref: string, s: ShareInput): Promise<Page> {
   const { page } = await need(ref, user, "owner");
   const set: [string, unknown][] = [];
   const role = (r: string | undefined, fallback = "viewer") => { if (r && !ROLES.includes(r)) throw new Oops(400, "bad_role", `A role is one of ${ROLES.join(", ")}.`); return r ?? fallback; };
   if (s.visibility !== undefined && !["private", "link", "public"].includes(s.visibility)) throw new Oops(400, "bad_visibility", "Visibility is private, link or public.");
   for (const k of ["until", "pin"] as const) if (s[k] != null && !Number.isFinite(s[k])) throw new Oops(400, "bad_number", `"${k}" is a number${k === "until" ? ", in milliseconds" : ""}, or null.`);
-  if (s.visibility && s.visibility !== "private" && page.visibility === "private") await safeToShare(page, s.pin ?? page.pinned ?? page.live);
+  // Only what puts another version in front of strangers is checked, so taking access away always works.
+  if ((s.visibility ?? page.visibility) !== "private" && (page.visibility === "private" || s.pin !== undefined || s.role === "editor")) {
+    // Link editors work on the live version, everyone else sees the pinned one.
+    const pin = s.pin === undefined ? page.pinned : s.pin;
+    for (const n of new Set([pin || page.live, ...((s.role ?? page.link_role) === "editor" ? [page.live] : [])])) await safeToShare((await getVersion(page.id, n)).files);
+  }
   if (s.visibility) set.push(["visibility", s.visibility]);
   if (s.visibility === "private" || s.visibility === "link") set.push(["listed", 0]);
   if (s.role) set.push(["link_role", role(s.role)]);
@@ -42,6 +39,8 @@ export async function share(user: User, ref: string, s: ShareInput): Promise<Pag
     set.push(["slug", s.slug]);
   }
   const work: [string, unknown[]][] = [];
+  // Addresses handed out so far stop working when anything they stood for changes. Letting one more person in changes nothing for them.
+  let rekey = set.some(([k, v]) => k !== "slug" && k !== "listed" && page[k as keyof Page] !== v);
   if (set.length) work.push([`update pages set ${set.map(([k]) => `${k} = ?`).join(", ")} where id = ?`, [...set.map(([, v]) => v), page.id]]);
   const fresh: { email: string; role: string }[] = [];
   for (const g of (s.invite ?? []).slice(0, 50)) {
@@ -49,9 +48,13 @@ export async function share(user: User, ref: string, s: ShareInput): Promise<Pag
     if (!/^([^\s@*]+|\*)@[^\s@]+\.[^\s@]+$/.test(email)) throw new Oops(400, "bad_email", `"${g.email}" isn't an email address. For a whole company, use *@company.com.`);
     if (/^\*@(gmail|outlook|hotmail|yahoo|icloud|proton|live|aol|gmx)\./.test(email)) throw new Oops(400, "too_wide", "That would share with everyone on a public mail service. Use a link instead.");
     work.push(["insert into grants (page_id, email, role, made) values (?,?,?,?) on conflict (page_id, email) do update set role = excluded.role", [page.id, email, role(g.role), Date.now()]]);
-    if (!email.startsWith("*") && !(await one("select 1 from grants where page_id = ? and email = ?", [page.id, email]))) fresh.push({ email, role: role(g.role) });
+    const had = await one<{ role: string }>("select role from grants where page_id = ? and email = ?", [page.id, email]);
+    if (had && had.role !== role(g.role)) rekey = true;
+    if (!email.startsWith("*") && !had) fresh.push({ email, role: role(g.role) });
   }
   for (const e of s.remove ?? []) work.push(["delete from grants where page_id = ? and email = ?", [page.id, e.trim().toLowerCase()]]);
+  if (s.remove?.length) rekey = true;
+  if (rekey) work.push(["update pages set access_rev = access_rev + 1 where id = ?", [page.id]]);
   if (work.length) await batch(work);
   if (platform().mailWorks && !user.guest) for (const g of fresh) {
     limit(`invite:${user.id}`, 5, 30);

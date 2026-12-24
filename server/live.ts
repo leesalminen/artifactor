@@ -1,4 +1,4 @@
-import { need, type Page } from "./access.ts";
+import { linkEnds, need, type Page } from "./access.ts";
 import { sessionCookieFrom, userFromCookie, type User } from "./auth.ts";
 import { APP_ORIGIN } from "./config.ts";
 import type { Who } from "./hub.ts";
@@ -15,6 +15,6 @@ export async function authorizeLive(headers: { origin?: string | null; cookie?: 
   const user = await userFromCookie(sessionCookieFrom(headers.cookie ?? undefined));
   if (!user) throw new Oops(401, "no_session", "Reload the page.");
   const { page, role } = await need(ref, user, "viewer", cookieIn(headers.cookie, unlockName(ref)));
-  return { page, user, who: { id: user.id, role, person: person(user), ...(page.share_ends && role !== "owner" ? { until: page.share_ends } : {}) } };
+  return { page, user, who: { id: user.id, role, person: person(user), until: linkEnds(page, role) } };
 }
 export const LIVE_PATH = /^\/api\/pages\/([\w-]+)\/live$/;

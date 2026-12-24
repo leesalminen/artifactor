@@ -145,6 +145,9 @@ if (framed) {
   if (MODE === "edit" || MODE === "view") editing({ post, hear, mode: MODE });
 } else queueMicrotask(async () => { me = await local("me", {}).catch(() => ANON); known(); greet(); });
 
+// An upload opens only for its page, which it knows by the address of whoever asks. A link can hide that, so it's given the page's own.
+addEventListener("click", (e) => { const a = (e.target as Element)?.closest?.("a[href]") as HTMLAnchorElement | null, base = location.pathname.match(/^\/~[^/]+/)?.[0]; if (a && base && a.origin === location.origin && a.pathname.startsWith("/_blob/")) a.href = base + a.pathname; }, true);
+
 /** After a dropped connection, ask for everything again; the answers are whole, so nothing is missed. */
 function resume() {
   for (const [sub, s] of subs) call("db.sub", { sub, query: s.query }).then((docs) => emit("db", { sub, docs }), s.fail);

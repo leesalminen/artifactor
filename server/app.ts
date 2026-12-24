@@ -1,11 +1,11 @@
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { setCookie } from "hono/cookie";
-import { atLeast, findPage, need, tell, versionFor, type Page, type Role } from "./access.ts";
-import { absorb, createGuest, createToken, endSession, ip, sendCode, sessionUser, startSession, userFromBearer, verifyCode, visitor, type User } from "./auth.ts";
+import { atLeast, findPage, need, proofFor, shotFrom, shotRef, tell, versionFor, type Page, type Role } from "./access.ts";
+import { absorb, createGuest, createToken, endSession, ip, mayMake, sendCode, sessionUser, startSession, userFromBearer, verifyCode, visitor, type User } from "./auth.ts";
 import { z } from "zod";
 import { BrandSpec, brandNotes, compile, contract, deleteBrand, getBrand, googleFont, listBrands, palettes, brandFromSite, readTokens, saveBrand } from "./brands.ts";
-import { getBlob, hold, putBlob, release } from "./blobs.ts";
+import { getBlob, keep, letGo, release } from "./blobs.ts";
 import { listThreads, removeThread, reply, resolve, startThread } from "./comments.ts";
 import { ANONYMOUS, APP_ORIGIN, APP_URL, CONTENT_HOST, CONTENT_SCHEME, LIMITS, PRODUCT, SIGNUPS, SOURCE_URL } from "./config.ts";
 import { lookCss } from "./craft.ts";
@@ -18,11 +18,12 @@ import { abilities, pageOp, people, person, uploadOut } from "./ops.ts";
 import { readPage } from "./page.ts";
 import { fork, getVersion, pageUrl, publish, readText, restore } from "./pages.ts";
 import { batch, defer, hub, J, one, platform, q } from "./platform.ts";
-import { describe, proof } from "./proof.ts";
+import { describe, proof, type Proof } from "./proof.ts";
+import { allow, asking, disallow } from "./proxy.ts";
 import { contentUrl, ranged, serveContent } from "./serve.ts";
 import { audience, grantsOf, share } from "./share.ts";
 import { exportsOn, TOOLS } from "./tools.ts";
-import { encrypt, escapeHtml, limit, newId, notFound, Oops, seal, sign, typeOf, unsign } from "./util.ts";
+import { encrypt, escapeHtml, limit, newId, notFound, Oops, seal, sha256, sign, typeOf, unsign } from "./util.ts";
 
 const DAY = 86400_000;
 export const app = new Hono();
@@ -57,6 +58,8 @@ app.use("/api/*", async (c, next) => {
   await next();
   if (!c.res.headers.has("cache-control")) c.res.headers.set("cache-control", "no-store");
 });
+/** Set when the token that was sent can only read. What it opens in turn may not do more than that. */
+const READS = "reads", onlyReads = (c: Context) => !!c.get(READS as never);
 /** Tokens that apps get by signing in open the tools and nothing else; ones made in Settings open the whole API. */
 async function maybe(c: Context, tools = false): Promise<User | null> {
   if (c.req.header("authorization")) {
@@ -64,6 +67,7 @@ async function maybe(c: Context, tools = false): Promise<User | null> {
     if (!got || (got.token.kind === "oauth" && !tools)) throw new Oops(401, "bad_token", "That token isn't valid here. Make one in Settings.");
     if (got.token.scope === "read" && c.req.method !== "GET" && !(tools && TOOLS.find((t) => t.name === c.req.param("name"))?.reads)) throw new Oops(403, "read_only", "This token can only read.");
     limit(`user:${got.user.id}`, 300, 600);
+    if (!got.token.scope.split(/\s+/).includes("write")) c.set(READS as never, true as never);
     return got.user;
   }
   return sessionUser(c);
@@ -74,7 +78,9 @@ const unlock = (c: Context) => (id: string) => cookieIn(c.req.header("cookie"), 
 const at = async (c: Context, level: Role, user?: User | null) => need(c.req.param("id")!, user === undefined ? await maybe(c) : user, level, unlock(c)(c.req.param("id")!));
 const body = async <T = any>(c: Context): Promise<T> => { try { return (await c.req.json()) as T; } catch { throw new Oops(400, "bad_json", "Send JSON."); } };
 const accountOut = (u: User) => ({ id: u.id, email: u.email, name: u.name, guest: !!u.guest, admin: !!u.admin, color: person(u).color });
-const pageOut = (p: Page) => ({ id: p.id, title: p.title, kind: p.kind, about: p.about, slug: p.slug, live: p.live, pinned: p.pinned, visibility: p.visibility, link_role: p.link_role, locked: !!p.password, share_ends: p.share_ends, brand_id: p.brand_id, folder: p.folder, listed: !!p.listed, starred: !!p.starred, thumb: p.thumb, views: p.views, made: p.made, changed: p.changed, ends: p.ends, deleted: p.deleted, forked_from: p.forked_from, url: pageUrl(p) });
+/** A proof as it leaves here: its pictures by names that open them. */
+const proofOut = (pf: Proof | null, p: Page) => pf && { ...pf, by: undefined, private: undefined, shots: Object.fromEntries(Object.entries(pf.shots).map(([k, h]) => [k, shotRef(p, h)])) };
+const pageOut = (p: Page) => ({ id: p.id, title: p.title, kind: p.kind, about: p.about, slug: p.slug, live: p.live, pinned: p.pinned, visibility: p.visibility, link_role: p.link_role, locked: !!p.password, share_ends: p.share_ends, brand_id: p.brand_id, folder: p.folder, listed: !!p.listed, starred: !!p.starred, thumb: p.thumb && shotRef(p, p.thumb), views: p.views, made: p.made, changed: p.changed, ends: p.ends, deleted: p.deleted, forked_from: p.forked_from, url: pageUrl(p) });
 
 app.get("/api/config", (c) => c.json({ product: PRODUCT, url: APP_URL, content: FRAMES, signups: SIGNUPS, anonymous: ANONYMOUS, maxFile: LIMITS.fileBytes, source: SOURCE_URL }));
 app.get("/api/me", async (c) => { const u = await maybe(c); return c.json({ user: u && accountOut(u) }); });
@@ -87,7 +93,8 @@ app.post("/api/me/delete", async (c) => {
   const u = await must(c), b = await body(c);
   if (b.confirm !== (u.email ?? u.name)) throw new Oops(400, "confirm", `Type ${u.email ?? u.name} to confirm.`);
   for (const p of await q<Page>("select * from pages where owner_id = ?", [u.id])) await erase(p.id);
-  await batch([...["sessions", "tokens", "secrets"].map((t): [string, unknown[]] => [`delete from ${t} where user_id = ?`, [u.id]]), ["delete from brand_revs where brand_id in (select id from brands where owner_id = ?)", [u.id]], ["delete from brands where owner_id = ?", [u.id]], ["delete from users where id = ?", [u.id]]]);
+  for (const b of await listBrands(u)) await deleteBrand(u, b.id);
+  await batch([...["sessions", "tokens", "secrets"].map((t): [string, unknown[]] => [`delete from ${t} where user_id = ?`, [u.id]]), ["delete from users where id = ?", [u.id]]]);
   await endSession(c);
   return c.json({ ok: true });
 });
@@ -131,9 +138,9 @@ app.post("/api/pages", async (c) => {
   }
   limit(`publish:${u.id}`, 30, 60);
   const b = await body(c);
-  const r = await publish(u, { title: b.title, about: b.about, kind: b.kind, folder: b.folder, files: filesIn(b), brand: b.brand, note: b.note, direction: b.direction, via: b.via === "app" ? "app" : "api" });
+  const r = await publish(u, { title: b.title, about: b.about, kind: b.kind, folder: b.folder, files: filesIn(b), brand: b.brand, note: b.note, direction: b.direction, via: b.via === "app" ? "app" : "api", vouch: true });
   const kept = r.created ? await untilClaimed(u, r.page.id, anon) : {};
-  return c.json({ ...(await published(r, b.proof !== false)), ...kept }, 201);
+  return c.json({ ...(await published(u, r, b.proof !== false)), ...kept }, 201);
 });
 function mayPublishUnnamed(c: Context) {
   if (!ANONYMOUS) throw new Oops(401, "signed_out", "This server needs an account. Make a token in Settings.");
@@ -157,11 +164,13 @@ function filesIn(b: any): Record<string, string | Uint8Array | null> {
   for (const [k, v] of Object.entries(b.files ?? {}) as [string, any][]) files[k] = v === null ? null : typeof v === "string" ? v : Buffer.from(String(v.base64 ?? ""), "base64");
   return files;
 }
-async function published(r: Awaited<ReturnType<typeof publish>>, wait: boolean) {
-  const run = r.unchanged && r.version.proof ? Promise.resolve(r.version.proof) : proof(r.page, r.version.n);
+async function published(u: User, r: Awaited<ReturnType<typeof publish>>, wait: boolean) {
+  const had = r.unchanged ? proofFor(r.version, r.page, u) : null, run: Promise<Proof | null> = had ? Promise.resolve(had) : proof(r.page, r.version.n, { id: u.id, role: r.role });
   if (!wait) defer(run);
   const pf = wait ? await run.catch((e) => { console.error("proof:", e); return null; }) : null;
-  return { id: r.page.id, url: pageUrl(r.page), version: r.version.n, merged: r.merged, unchanged: r.unchanged, ...(wait ? { proof: pf && { ...pf, shots: shotUrls(pf.shots) }, report: describe(pf) } : {}) };
+  // Read again: sharing can have changed since, and picture names go by that.
+  const shown = pf && proofOut(pf, await findPage(r.page.id));
+  return { id: r.page.id, url: pageUrl(r.page), version: r.version.n, merged: r.merged, unchanged: r.unchanged, ...(wait ? { proof: shown && { ...shown, shots: shotUrls(shown.shots) }, report: describe(pf) } : {}) };
 }
 const shotUrls = (s: Record<string, string>) => Object.fromEntries(Object.entries(s).map(([k, h]) => [k, `${APP_URL}/shot/${h}.jpg`]));
 
@@ -178,8 +187,10 @@ app.get("/api/pages/:id", async (c) => {
   const own = role === "owner";
   return c.json({
     page: { ...pageOut(page), ...(own ? {} : { folder: null, starred: false, views: undefined }) }, role, can: abilities(role), me: { ...person(u), role, can: abilities(role) }, owner,
-    version: { n: v.n, note: v.note, made: v.made, via: v.via, proof: atLeast(role, "editor") ? v.proof : null, tweaks: v.manifest.tweaks ?? [], theme: v.manifest.theme ?? "auto", db: !!v.manifest.db, ai: !!v.manifest.ai, files: Object.keys(v.files).length },
-    url: contentUrl(page, n, mode, { brand: c.req.query("brand") === undefined ? page.brand_id : own ? c.req.query("brand") || null : page.brand_id }), mode, brand, audience: own ? await audience(page) : null,
+    version: { n: v.n, note: v.note, made: v.made, via: v.via, proof: atLeast(role, "editor") ? proofOut(proofFor(v, page, u), page) : null, tweaks: v.manifest.tweaks ?? [], theme: v.manifest.theme ?? "auto", db: !!v.manifest.db, ai: !!v.manifest.ai, files: Object.keys(v.files).length },
+    url: contentUrl(page, n, mode, role, own && c.req.query("brand") !== undefined ? c.req.query("brand") || null : page.brand_id, onlyReads(c)), mode, brand, audience: own ? await audience(page) : null,
+    // Routes that wait for the owner's yes before they may use a key.
+    asks: own ? await asking(page, v.manifest) : [],
   });
 });
 app.patch("/api/pages/:id", async (c) => {
@@ -199,19 +210,19 @@ app.patch("/api/pages/:id", async (c) => {
 app.put("/api/pages/:id", async (c) => {
   const u = await must(c), b = await body(c);
   limit(`publish:${u.id}`, 30, 60);
-  const r = await publish(u, { id: (await at(c, "editor", u)).page.id, title: b.title, about: b.about, files: b.html || b.files ? filesIn(b) : undefined, edits: b.edits, base: b.base, replaceAll: !!b.replace_all, note: b.note, brand: b.brand, via: b.via === "app" ? "app" : "api" });
-  return c.json(await published(r, b.proof !== false));
+  const r = await publish(u, { id: (await at(c, "editor", u)).page.id, unlock: unlock(c)(c.req.param("id")), title: b.title, about: b.about, files: b.html || b.files ? filesIn(b) : undefined, edits: b.edits, base: b.base, replaceAll: !!b.replace_all, note: b.note, brand: b.brand, via: b.via === "app" ? "app" : "api", vouch: true });
+  return c.json(await published(u, r, b.proof !== false));
 });
 app.delete("/api/pages/:id", async (c) => {
   const { page } = await at(c, "owner", await must(c));
   if (c.req.query("forever")) await erase(page.id);
-  else { await q("update pages set deleted = ? where id = ?", [Date.now(), page.id]); await tell(page.id, "access"); }
+  else { await q("update pages set deleted = ?, access_rev = access_rev + 1 where id = ?", [Date.now(), page.id]); await tell(page.id, "access"); }
   return c.json({ ok: true });
 });
 app.post("/api/pages/:id/undelete", async (c) => { const { page } = await at(c, "owner", await must(c)); await q("update pages set deleted = null where id = ?", [page.id]); return c.json({ ok: true }); });
 export async function erase(id: string) {
   await hub(id).wipe();
-  await batch([["delete from comments where thread_id in (select id from threads where page_id = ?)", [id]], ...["threads", "versions", "grants", "visits", "uploads", "reports"].map((t): [string, unknown[]] => [`delete from ${t} where page_id = ?`, [id]]), ["delete from pages where id = ?", [id]]]);
+  await batch([["delete from comments where thread_id in (select id from threads where page_id = ?)", [id]], ...["threads", "versions", "grants", "visits", "uploads", "reports", "route_oks"].map((t): [string, unknown[]] => [`delete from ${t} where page_id = ?`, [id]]), ["delete from pages where id = ?", [id]]]);
   await release(id);
 }
 app.post("/api/pages/:id/unlock", async (c) => {
@@ -226,21 +237,21 @@ app.post("/api/pages/:id/unlock", async (c) => {
 app.post("/api/pages/:id/fork", async (c) => { const u = await someone(c); await at(c, "viewer", u); return c.json({ id: await fork(u, c.req.param("id"), unlock(c)(c.req.param("id"))) }, 201); });
 
 app.get("/api/pages/:id/versions", async (c) => {
-  const { page } = await at(c, "editor");
+  const u = await maybe(c), { page } = await at(c, "editor", u);
   const rows = await q("select n, author_id, via, note, made, proof from versions where page_id = ? order by n desc limit 300", [page.id]);
   const who = await people(rows.map((r) => r.author_id));
-  return c.json({ versions: rows.map((r) => { const pf = r.proof ? JSON.parse(r.proof) : null; return { n: r.n, via: r.via, note: r.note, made: r.made, author: who[r.author_id] ?? null, thumb: pf?.shots.desktop, issues: pf ? pf.issues.filter((i: any) => i.level === "error").length : null }; }) });
+  return c.json({ versions: rows.map((r) => { const all = r.proof ? JSON.parse(r.proof) : null, pf = proofFor({ proof: all }, page, u), pic = pf?.shots.desktop ?? (all?.by && all.shots.visitor); return { n: r.n, via: r.via, note: r.note, made: r.made, author: who[r.author_id] ?? null, thumb: pic ? shotRef(page, pic) : undefined, issues: pf ? pf.issues.filter((i: any) => i.level === "error").length : null }; }) });
 });
 app.get("/api/pages/:id/versions/:n", async (c) => {
-  const { page } = await at(c, "editor"), v = await getVersion(page.id, Number(c.req.param("n")));
-  return c.json({ n: v.n, files: Object.entries(v.files).map(([path, f]) => ({ path, size: f.size, type: f.type })), url: contentUrl(page, v.n, "view"), proof: v.proof });
+  const u = await maybe(c), { page, role } = await at(c, "editor", u), v = await getVersion(page.id, Number(c.req.param("n")));
+  return c.json({ n: v.n, files: Object.entries(v.files).map(([path, f]) => ({ path, size: f.size, type: f.type })), url: contentUrl(page, v.n, "view", role, page.brand_id, onlyReads(c)), proof: proofOut(proofFor(v, page, u), page) });
 });
 app.get("/api/pages/:id/source", async (c) => {
   const { page } = await at(c, "editor"), v = await getVersion(page.id, Number(c.req.query("v")) || page.live);
   return c.text(await readText(v.files, c.req.query("path") ?? "index.html"), 200, { "x-version": String(v.n), "content-type": "text/plain; charset=utf-8" });
 });
-app.post("/api/pages/:id/restore", async (c) => { const u = await must(c); await at(c, "editor", u); return c.json({ version: await restore(u, c.req.param("id"), Number((await body(c)).n)) }); });
-app.post("/api/pages/:id/proof", async (c) => { const { page } = await at(c, "editor", await must(c)); limit(`proof:${page.id}`, 6, 10); const pf = await proof(page, page.live); return c.json({ proof: pf }); });
+app.post("/api/pages/:id/restore", async (c) => { const u = await must(c); await at(c, "editor", u); return c.json({ version: await restore(u, c.req.param("id"), Number((await body(c)).n), unlock(c)(c.req.param("id"))) }); });
+app.post("/api/pages/:id/proof", async (c) => { const u = await must(c), { page, role } = await at(c, "editor", u); limit(`proof:${page.id}`, 6, 10); return c.json({ proof: proofOut(await proof(page, page.live, { id: u.id, role }), await findPage(page.id)) }); });
 
 /** Words changed on the page itself, written back to exactly where they are in the source. */
 app.post("/api/pages/:id/text", async (c) => {
@@ -248,8 +259,8 @@ app.post("/api/pages/:id/text", async (c) => {
   const src = await readText((await getVersion(page.id, Number(b.base))).files, "index.html");
   const [s, e] = [Number(b.start), Number(b.end)];
   if (!(s >= 0 && e >= s && e <= src.length) || typeof b.html !== "string") throw new Oops(400, "bad_range", "That edit doesn't match the page.");
-  const r = await publish(u, { id: page.id, files: { "index.html": src.slice(0, s) + b.html + src.slice(e) }, base: Number(b.base), via: "app", note: "Edited text" });
-  defer(proof(r.page, r.version.n));
+  const r = await publish(u, { id: page.id, files: { "index.html": src.slice(0, s) + b.html + src.slice(e) }, base: Number(b.base), via: "app", unlock: unlock(c)(c.req.param("id")), note: "Edited text" });
+  defer(proof(r.page, r.version.n, { id: u.id, role: r.role }));
   return c.json({ version: r.version.n });
 });
 app.post("/api/pages/:id/tweaks", async (c) => {
@@ -258,8 +269,18 @@ app.post("/api/pages/:id/tweaks", async (c) => {
   if (!info.manifestSpan) throw new Oops(400, "no_tweaks", "This page has no tweaks.");
   const m = JSON.parse(src.slice(...info.manifestSpan));
   for (const [i, value] of Object.entries(b.values ?? {})) if (m.tweaks?.[Number(i)]) Object.assign(m.tweaks[Number(i)], { value, set: true });
-  const r = await publish(u, { id: page.id, files: { "index.html": src.slice(0, info.manifestSpan[0]) + `\n${JSON.stringify(m, null, 2).replace(/</g, "\\u003c")}\n` + src.slice(info.manifestSpan[1]) }, via: "app", note: "Adjusted tweaks" });
+  const r = await publish(u, { id: page.id, files: { "index.html": src.slice(0, info.manifestSpan[0]) + `\n${JSON.stringify(m, null, 2).replace(/</g, "\\u003c")}\n` + src.slice(info.manifestSpan[1]) }, via: "app", unlock: unlock(c)(c.req.param("id")), note: "Adjusted tweaks" });
   return c.json({ version: r.version.n });
+});
+
+/** The owner says which routes may use their keys. They name what they were shown, so a route changed in the meantime isn't let in. */
+app.post("/api/pages/:id/routes", async (c) => {
+  const { page } = await at(c, "owner", await must(c)), b = await body(c), marks = (x: unknown) => (Array.isArray(x) ? x.filter((m): m is string => /^[a-f0-9]{64}$/.test(m)).slice(0, 100) : []);
+  const m = (await getVersion(page.id, page.live)).manifest, waiting = new Set((await asking(page, m)).map((a) => a.mark)), yes = marks(b.allow);
+  if (yes.some((h) => !waiting.has(h))) throw new Oops(409, "changed", "The page changed since you looked. Read what it asks for now, then decide.");
+  await allow(page, yes);
+  if (marks(b.revoke).length) await disallow(page, marks(b.revoke));
+  return c.json({ asks: await asking(page, m) });
 });
 
 // ---- Sharing, comments, data, files -------------------------------------------------------------------
@@ -276,20 +297,22 @@ app.post("/api/pages/:id/op", async (c) => {
   const u = await someone(c), { page, role } = await at(c, "viewer", u), { op, x } = await body(c);
   limit(`op:${u.id}`, 240, 480);
   const manifest = (await getVersion(page.id, versionFor(page, role))).manifest;
-  const base = { pageId: page.id, userId: u.id, role, manifest };
+  const base = { pageId: page.id, userId: u.id, role, manifest, unlock: unlock(c)(c.req.param("id")) };
   if (op === "comments.list") return c.json({ ok: 1, r: await listThreads(page.id) });
   try { return c.json({ ok: 1, r: (await pageOp(base, op, x ?? {})) ?? null }); } catch (e) { if (e instanceof Oops) return c.json({ ok: 0, code: e.code, message: e.message, extra: e.extra }); throw e; }
 });
 app.post("/api/pages/:id/uploads", async (c) => {
-  const u = await someone(c), { page } = await at(c, "contributor", u);
+  const u = await someone(c), { page, role } = await at(c, "contributor", u);
   limit(`upload:${u.id}`, 30, 60);
-  return c.json(await storeUpload(c, { page: page.id, user: u.id }), 201);
+  return c.json(await storeUpload(c, { page, user: u, visitor: !atLeast(role, "editor") }), 201);
 });
 app.get("/api/pages/:id/uploads", async (c) => { const { page } = await at(c, "editor"); return c.json({ uploads: (await q("select * from uploads where page_id = ? order by made desc", [page.id])).map(uploadOut) }); });
-app.delete("/api/pages/:id/uploads/:up", async (c) => { const { page } = await at(c, "editor", await must(c)); await q("delete from uploads where id = ? and page_id = ?", [`${page.id}.${c.req.param("up")}`, page.id]); return c.json({ ok: true }); });
+app.delete("/api/pages/:id/uploads/:up", async (c) => { const { page } = await at(c, "editor", await must(c)); await letGo(page.id, (await q<{ hash: string }>("delete from uploads where id = ? and page_id = ? returning hash", [`${page.id}.${c.req.param("up")}`, page.id])).map((r) => r.hash)); return c.json({ ok: true }); });
 
 const SAFE = /^(image\/(png|jpeg|gif|webp|avif|svg\+xml|x-icon)|audio\/|video\/|font\/|text\/(plain|csv|markdown|vtt)|application\/(json|pdf|zip|octet-stream|vnd\.openxmlformats[\w.\-]+))/;
-async function storeUpload(c: Context, to: { page?: string; brand?: string; user: string }) {
+async function storeUpload(c: Context, to: { page?: Page; brand?: string; user: User; visitor?: boolean }) {
+  // A guest costs nothing to make, so theirs are counted by address too.
+  if (to.user.guest) limit(`upload-ip:${ip(c)}`, 30, 60);
   const bytes = new Uint8Array(await c.req.arrayBuffer());
   if (!bytes.length) throw new Oops(400, "empty", "That file is empty.");
   if (bytes.length > LIMITS.fileBytes) throw new Oops(413, "too_big", `A file can be up to ${LIMITS.fileBytes / 1048576} MB.`);
@@ -297,20 +320,24 @@ async function storeUpload(c: Context, to: { page?: string; brand?: string; user
   let type = typeOf(name);
   if (type === "application/octet-stream" && c.req.header("content-type")) type = c.req.header("content-type")!.split(";")[0];
   if (!SAFE.test(type)) type = "application/octet-stream";
-  const { hash, size } = await putBlob(bytes);
-  await hold(to.page ?? `brand:${to.brand}`, [hash]);
+  const hash = sha256(bytes), size = bytes.length;
+  await keep(to.page?.id ?? `brand:${to.brand}`, to.page?.owner_id ?? to.user.id, [{ hash, size, bytes }], to.visitor);
   // Copies of a page keep the last part of the id, so links inside the copied page still work.
-  const id = to.page ? `${to.page}.${newId(10)}` : newId(16);
-  await q("insert into uploads (id, page_id, brand_id, hash, type, name, size, author_id, made) values (?,?,?,?,?,?,?,?,?)", [id, to.page ?? null, to.brand ?? null, hash, type, name, size, to.user, Date.now()]);
-  return uploadOut({ id, name, type, size, author_id: to.user, made: Date.now() });
+  const id = to.page ? `${to.page.id}.${newId(10)}` : newId(16);
+  await q("insert into uploads (id, page_id, brand_id, hash, type, name, size, author_id, made) values (?,?,?,?,?,?,?,?,?)", [id, to.page?.id ?? null, to.brand ?? null, hash, type, name, size, to.user.id, Date.now()]);
+  return uploadOut({ id, name, type, size, author_id: to.user.id, made: Date.now() });
 }
 /** One-time upload addresses, so an agent can send a large file with curl instead of through its own context. */
 export const uploadUrl = (t: { page?: string; brand?: string; user: string }) => `${APP_URL}/up/${sign({ ...t, up: 1, exp: Date.now() + 3600_000 })}`;
 app.on(["PUT", "POST"], "/up/:token", async (c) => {
   const t = unsign<{ up: 1; page?: string; brand?: string; user: string }>(c.req.param("token"));
   if (!t?.up) throw new Oops(403, "expired", "This upload address has expired. Ask for a new one.");
+  // The address says who asked for it. What they may do is looked up now, since it can have changed.
+  const u = await one<User>("select * from users where id = ?", [t.user]);
+  if (!u) throw notFound();
   limit(`upload:${t.user}`, 60, 120);
-  return c.json(await storeUpload(c, t), 201);
+  if (t.page) return c.json(await storeUpload(c, { page: (await need(t.page, u, "editor")).page, user: u }), 201);
+  return c.json(await brandUpload(c, u, t.brand!), 201);
 });
 
 const ownerWho = (u: User, role: Role) => ({ id: u.id, role });
@@ -335,7 +362,7 @@ app.get("/api/pages/:id/export/:format", async (c) => {
   if (!(format in FORMATS)) throw new Oops(400, "bad_format", `Export as one of: ${Object.keys(FORMATS).join(", ")}.`);
   if ((format === "json" || format === "zip") && !atLeast(role, "editor")) throw new Oops(403, "not_allowed", "Only editors can export the source or the data.");
   limit(`export:${u.id}`, 6, 12);
-  const e = await exportPage(page, versionFor(page, role), format);
+  const e = await exportPage(page, versionFor(page, role), { id: u.id, role, reads: onlyReads(c) }, format);
   return new Response(new Uint8Array(e.body), { headers: { "content-type": e.type, "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(e.name)}`, "cache-control": "no-store", "content-security-policy": "sandbox" } });
 });
 
@@ -345,7 +372,9 @@ const brandOut = (b: Awaited<ReturnType<typeof getBrand>>) => ({ id: b.id, name:
 app.get("/api/brands", async (c) => { const u = await maybe(c); return c.json({ brands: u ? (await listBrands(u)).map(brandOut) : [] }); });
 app.get("/api/brands/:id", async (c) => { const b = await getBrand(await must(c), c.req.param("id")); return c.json({ brand: brandOut(b), contract: contract(b), pages: (await q<Page>("select * from pages where brand_id = ? and deleted is null order by changed desc limit 24", [b.id])).map(pageOut) }); });
 app.post("/api/brands", async (c) => {
-  const u = await someone(c), b = await body(c);
+  let u = await maybe(c);
+  if (!u) { mayPublishUnnamed(c); u = await visitor(c); }
+  const b = await body(c);
   if (b.url) { limit(`site:${u.id}`, 4, 8); return c.json({ brand: brandOut((await brandFromSite(u, b.url, { name: b.name })).brand) }, 201); }
   if (b.tokens) return c.json({ brand: brandOut(await saveBrand(u, { name: b.name, spec: readTokens(b.tokens) })) }, 201);
   return c.json({ brand: brandOut(await saveBrand(u, { name: b.name, spec: b.spec ?? {} })) }, 201);
@@ -359,7 +388,8 @@ app.put("/api/brands/:id", async (c) => {
   return c.json({ brand: brandOut(b), contract: contract(b) });
 });
 app.delete("/api/brands/:id", async (c) => { await deleteBrand(await must(c), c.req.param("id")); return c.json({ ok: true }); });
-app.post("/api/brands/:id/uploads", async (c) => { const u = await must(c), b = await getBrand(u, c.req.param("id")); return c.json(await storeUpload(c, { brand: b.id, user: u.id }), 201); });
+app.post("/api/brands/:id/uploads", async (c) => { const u = await must(c); limit(`upload:${u.id}`, 30, 60); return c.json(await brandUpload(c, u, c.req.param("id")), 201); });
+const brandUpload = async (c: Context, u: User, ref: string) => { mayMake(u); return storeUpload(c, { brand: (await getBrand(u, ref)).id, user: u }); };
 
 // ---- Tokens and secrets -----------------------------------------------------------------------------------
 
@@ -395,11 +425,12 @@ app.post("/api/claim/:token", async (c) => {
   if (from.id !== u.id) await absorb(from.id, u.id);
   return c.json({ id });
 });
-const phoneShot = (r: any): string | null => { try { return JSON.parse(r.proof).shots.phone ?? null; } catch { return null; } };
+/** Only from a proof that read nobody's records: this list is for everyone. */
+const phoneShot = (r: any): string | null => { try { const pf: Proof = JSON.parse(r.proof); return pf.private === false && pf.shots.phone ? shotRef(r, pf.shots.phone) : null; } catch { return null; } };
 app.get("/api/explore", async (c) => {
   const kind = c.req.query("kind");
   const rows = await q<Page & { owner: string }>(`select p.*, u.name owner, (select proof from versions v where v.page_id = p.id and v.n = coalesce(p.pinned, p.live)) proof from pages p join users u on u.id = p.owner_id where p.listed = 1 and p.visibility = 'public' and p.deleted is null and p.held is null and p.password is null ${kind ? "and p.kind = ?" : ""} order by p.starred desc, p.changed desc limit 60`, kind ? [kind] : []);
-  return c.json({ pages: rows.map((r) => ({ id: r.id, slug: r.slug, title: r.title, about: r.about, kind: r.kind, thumb: r.thumb, phone: phoneShot(r), owner: r.owner, changed: r.changed, url: pageUrl(r) })) });
+  return c.json({ pages: rows.map((r) => ({ id: r.id, slug: r.slug, title: r.title, about: r.about, kind: r.kind, thumb: r.thumb && shotRef(r, r.thumb), phone: phoneShot(r), owner: r.owner, changed: r.changed, url: pageUrl(r) })) });
 });
 app.post("/api/pages/:id/report", async (c) => {
   const p = await findPage(c.req.param("id")), u = await someone(c);
@@ -409,7 +440,7 @@ app.post("/api/pages/:id/report", async (c) => {
 });
 const admin = async (c: Context) => { const u = await must(c); if (!u.admin) throw notFound("That"); return u; };
 app.get("/api/admin/reports", async (c) => { await admin(c); return c.json({ reports: await q("select r.*, p.title, p.held, p.owner_id, u.email owner_email from reports r join pages p on p.id = r.page_id join users u on u.id = p.owner_id where r.closed is null order by r.made desc limit 200") }); });
-app.post("/api/admin/pages/:id", async (c) => { await admin(c); const b = await body(c), p = await findPage(c.req.param("id")); await batch([["update pages set held = ? where id = ?", [b.hold ? String(b.reason ?? "Reported") : null, p.id]], ["update reports set closed = ? where page_id = ?", [Date.now(), p.id]]]); await tell(p.id, "access"); return c.json({ ok: true }); });
+app.post("/api/admin/pages/:id", async (c) => { await admin(c); const b = await body(c), p = await findPage(c.req.param("id")); await batch([["update pages set held = ?, access_rev = access_rev + 1 where id = ?", [b.hold ? String(b.reason ?? "Reported") : null, p.id]], ["update reports set closed = ? where page_id = ?", [Date.now(), p.id]]]); await tell(p.id, "access"); return c.json({ ok: true }); });
 
 // ---- Agents, static ---------------------------------------------------------------------------------
 
@@ -438,16 +469,16 @@ app.post("/api/tools/:name", async (c) => {
     u = await createGuest();
     first = true;
   }
-  const a = await t.run(u, p.data);
+  const a = await t.run(u, p.data, { reads: onlyReads(c) });
   if (t.name === "publish" && u.guest && !(p.data as any).id) extra = await untilClaimed(u, a.data!.id as string, first);
   if (extra.claim_url) a.text = `You aren't signed in, so this page lasts 24 hours unless your person opens the claim link.\n\n${a.text.replace(/^Private: only you can open it\..*$/m, "Anyone with the link can view.")}`;
   return c.json({ text: a.text, images: (a.images ?? []).map((i) => ({ type: i.type, name: i.name, base64: Buffer.from(i.data).toString("base64") })), ...a.data, ...extra });
 });
 
 app.get("/shot/:file", async (c) => {
-  const hash = c.req.param("file").match(/^([a-f0-9]{64})\.jpg$/)?.[1], b = hash && (await getBlob(hash));
+  const hash = await shotFrom(c.req.param("file").replace(/\.jpg$/, "")), b = hash && (await getBlob(hash));
   if (!b || b[0] !== 0xff || b[1] !== 0xd8) throw notFound("That picture");
-  return new Response(new Uint8Array(b), { headers: { "content-type": "image/jpeg", "cache-control": "public, max-age=31536000, immutable" } });
+  return new Response(new Uint8Array(b), { headers: { "content-type": "image/jpeg", "cache-control": "private, max-age=3600" } });
 });
 app.use("/api/config", cors());
 /** The command line and the page for agents, with this server's own address in them. */
@@ -477,9 +508,9 @@ app.get("*", async (c) => {
   const ref = path.match(/^(?:a|embed)\/([\w-]+)/)?.[1];
   if (ref) {
     const p = await findPage(ref).catch(() => null);
-    const open = p && p.visibility !== "private" && !p.password && !p.held && !p.deleted;
+    const open = p && p.visibility !== "private" && !p.password && !p.held && !p.deleted && !(p.share_ends && p.share_ends < Date.now());
     const t = open ? p.title : PRODUCT, d = open ? p.about : "";
-    html = html.replace(/<title>[^<]*<\/title>/, `<title>${escapeHtml(t)}</title>`).replace("</head>", `${open && p.visibility === "public" ? "" : '<meta name="robots" content="noindex">'}${open ? `<meta property="og:title" content="${escapeHtml(t)}"><meta property="og:description" content="${escapeHtml(d)}"><meta property="og:url" content="${pageUrl(p)}">${p.thumb ? `<meta property="og:image" content="${APP_URL}/shot/${p.thumb}.jpg"><meta name="twitter:card" content="summary_large_image">` : ""}` : ""}</head>`);
+    html = html.replace(/<title>[^<]*<\/title>/, `<title>${escapeHtml(t)}</title>`).replace("</head>", `${open && p.visibility === "public" ? "" : '<meta name="robots" content="noindex">'}${open ? `<meta property="og:title" content="${escapeHtml(t)}"><meta property="og:description" content="${escapeHtml(d)}"><meta property="og:url" content="${pageUrl(p)}">${p.thumb ? `<meta property="og:image" content="${APP_URL}/shot/${shotRef(p, p.thumb)}.jpg"><meta name="twitter:card" content="summary_large_image">` : ""}` : ""}</head>`);
   }
   return c.html(html, 200, { "cache-control": "no-cache" });
 });
@@ -526,6 +557,8 @@ export async function sweep() {
   const now = Date.now();
   for (const p of await q<{ id: string }>("select id from pages where (deleted is not null and deleted < ?) or (ends is not null and ends < ?) limit 200", [now - 30 * DAY, now])) await erase(p.id);
   for (const r of await q<{ owner: string }>("select distinct owner from refs where owner like 'export:%' and owner < ?", [exportsOn(now - 2 * DAY)])) await release(r.owner);
+  // Brands of guests who can't come back: no way in, and no page that wears them.
+  for (const u of await q<User>("select * from users where guest = 1 and made < ? and id in (select owner_id from brands) and id not in (select owner_id from pages) and id not in (select user_id from sessions where ends > ?) and id not in (select user_id from tokens where ends is null or ends > ?) limit 100", [now - 7 * DAY, now, now])) for (const b of await listBrands(u)) await deleteBrand(u, b.id);
   await batch([["delete from sessions where ends < ?", [now]], ["delete from login_codes where ends < ?", [now]], ["delete from oauth_codes where ends < ?", [now]], ["delete from tokens where ends is not null and ends < ?", [now]], ["delete from visits where day < ?", [new Date(now - 90 * DAY).toISOString().slice(0, 10)]],
     ["delete from users where guest = 1 and made < ? and id not in (select owner_id from pages) and id not in (select user_id from sessions) and id not in (select user_id from tokens) and id not in (select owner_id from brands)", [now - 7 * DAY]]]);
 }

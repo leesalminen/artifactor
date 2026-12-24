@@ -8,15 +8,18 @@ import { code } from "../kit/_qr.ts";
 import { KNOWN, strays } from "../runtime/known.ts";
 import { evaluate, FUNCTIONS, ref, shift, type Val } from "../kit/_formula.ts";
 import { applyWrite, select } from "../runtime/local.ts";
+import { outbound, readAtMost } from "../server/bounded.ts";
 import { contrast, parseColor, toHex } from "../server/color.ts";
 import { compile, palettes, readTokens } from "../server/brands.ts";
 import { setSecret } from "../server/config.ts";
 import { PageHub, type HubIo, type Sock } from "../server/hub.ts";
+import { oauth } from "../server/oauth.ts";
 import { gate, inside, outside, outsideLookup, publicHost } from "../server/outside.ts";
-import { annotate, readPage } from "../server/page.ts";
+import { annotate, asksSecrets, readPage } from "../server/page.ts";
 import { asKind } from "../server/pages.ts";
 import { setPlatform } from "../server/platform.ts";
-import { proxy } from "../server/proxy.ts";
+import { markOf, proxy, type Calling } from "../server/proxy.ts";
+import type { Role } from "../server/access.ts";
 import { tweakCss } from "../server/serve.ts";
 import { complete } from "../server/tokens.ts";
 import { cleanPath, decrypt, encrypt, limit, sign, unsign } from "../server/util.ts";
@@ -50,7 +53,8 @@ describe("colour", () => {
 describe("reading a page", () => {
   it("finds the settings, the title, and fields that ask for secrets", () => {
     const i = readPage(`<!doctype html><title>Hi &amp; bye</title><script type="application/json" id="artifactor">{"ai":true}</script><input type=password>`);
-    expect(i).toMatchObject({ title: "Hi & bye", manifest: { ai: true }, asksSecrets: true, hasDoctype: true });
+    expect(i).toMatchObject({ title: "Hi & bye", manifest: { ai: true }, hasDoctype: true });
+    expect(asksSecrets("<p>x</p><input type=PASSWORD>")).toBe(true); expect(asksSecrets(`<input autocomplete="cc-number">`)).toBe(true); expect(asksSecrets("<input type=text>")).toBe(false);
   });
   it("says what's wrong with the settings", () => {
     expect(() => readPage(`<script type="application/json" id="artifactor">{"datbase":{}}</script>`)).toThrow(/datbase/);
@@ -166,16 +170,51 @@ describe("the way out", () => {
   });
 });
 
+describe("answers from servers strangers choose", () => {
+  const endless = (seen: { sent: number; cut: boolean }) => new Response(new ReadableStream({ pull(c) { seen.sent += 65536; c.enqueue(new Uint8Array(65536)); }, cancel() { seen.cut = true; } }));
+  it("stops reading at the limit and hangs up, whatever length was stated", async () => {
+    const seen = { sent: 0, cut: false };
+    await expect(readAtMost(endless(seen), 1048576)).rejects.toMatchObject({ status: 502, code: "too_big" });
+    expect(seen.cut).toBe(true); expect(seen.sent).toBeLessThan(1048576 + 4 * 65536);
+    const said = { sent: 0, cut: false };
+    await expect(readAtMost(new Response(endless(said).body, { headers: { "content-length": "9999999" } }), 1000)).rejects.toMatchObject({ code: "too_big" });
+    expect(said.cut).toBe(true);
+    expect(Buffer.from(await readAtMost(new Response("just fits"), 9)).toString()).toBe("just fits");
+  });
+  it("cuts off an endless answer to an API route", async () => {
+    const seen = { sent: 0, cut: false };
+    setPlatform({ db: { q: async () => [{ owner_id: "ada" }], batch: async () => {} }, publicHost: async () => true, outside: async () => endless(seen) } as any);
+    await expect(proxy(new Request("http://x/"), "endless", { api: { w: { url: "https://a.test/" } } } as any, "w", "", { role: "viewer" })).rejects.toMatchObject({ code: "too_big" });
+    expect(seen.cut).toBe(true);
+  });
+  it("cuts off an endless description of an app that wants to connect", async () => {
+    const seen = { sent: 0, cut: false };
+    setPlatform({ publicHost: async () => true, outside: async () => endless(seen) } as any);
+    expect((await oauth.request("/authorize?client_id=https://a.test/me.json")).status).toBe(400);
+    expect(seen.cut).toBe(true); expect(seen.sent).toBeLessThan(6 * 65536);
+  });
+  it("lets only so many out at once, for one page and for all", async () => {
+    let now = 0, most = 0; const free: (() => void)[] = [];
+    const hold = (key: string) => outbound(key, async () => { most = Math.max(most, ++now); await new Promise<void>((ok) => free.push(ok)); now--; });
+    const one = Array.from({ length: 10 }, () => hold("a"));
+    await new Promise((ok) => setTimeout(ok, 120)); expect(now).toBe(6);
+    const rest = Array.from({ length: 40 }, (_, i) => hold(`b${i}`));
+    await new Promise((ok) => setTimeout(ok, 120)); expect(now).toBe(24);
+    const t = setInterval(() => free.splice(0).forEach((f) => f()), 10);
+    await Promise.all([...one, ...rest]); clearInterval(t); expect(most).toBe(24);
+  });
+});
+
 describe("API routes with a secret", () => {
-  let sent: { url: string; headers: Headers }[];
+  let sent: { url: string; headers: Headers }[], oks: "all" | string[];
   beforeEach(() => {
-    sent = [];
+    sent = []; oks = "all";
     setPlatform({
-      db: { q: async (sql: string) => (/owner_id from pages/.test(sql) ? [{ owner_id: "ada" }] : [{ value: encrypt("s3cret"), host: "api.weather.test" }]) as any, batch: async () => {} },
+      db: { q: async (sql: string, x: any[]) => (/owner_id from pages/.test(sql) ? [{ owner_id: "ada" }] : /route_oks/.test(sql) ? (oks === "all" || oks.includes(x[2]) ? [{ ok: 1 }] : []) : [{ value: encrypt("s3cret"), host: "api.weather.test" }]) as any, batch: async () => {} },
       publicHost: async () => true, outside: async (u: any, i: any) => { sent.push({ url: String(u), headers: i.headers }); return new Response(`<script>1</script>`, { headers: { "content-type": "text/html" } }); },
     } as any);
   });
-  const go = (api: any, rest = "w", search = "") => proxy(new Request("http://x/", { headers: { cookie: "mine=1" } }), `p${Math.random()}`, { api } as any, rest, search);
+  const go = (api: any, rest = "w", search = "", by: Calling = { role: "viewer" }, method = "GET", page = `p${Math.random()}`) => proxy(new Request("http://x/", { method, headers: { cookie: "mine=1" } }), page, { api } as any, rest, search, by);
   it("adds the secret on the way out, and never runs the answer as a page", async () => {
     const r = await go({ w: { url: "https://api.weather.test/v1", headers: { authorization: "Bearer ${WEATHER_KEY}" } } }, "w/today", "?q=oslo");
     expect(sent[0].url).toBe("https://api.weather.test/v1/today?q=oslo");
@@ -189,6 +228,44 @@ describe("API routes with a secret", () => {
     await go({ w: { url: "https://api.weather.test/v1" } }, "w", "?q=${WEATHER_KEY}").catch(() => {});
     expect(sent.map((s) => decodeURIComponent(s.url)).join()).not.toContain("s3cret");
     await expect(go({ w: { url: "https://api.weather.test/v1" } }, "other")).rejects.toThrow();
+  });
+  const W = { url: "https://api.weather.test/v1", headers: { authorization: "Bearer ${WEATHER_KEY}" } };
+  const code = (p: Promise<unknown>) => p.then(() => "ok", (e) => e.code);
+  it("lets viewers read and contributors write, unless the route says otherwise", async () => {
+    const all = { ...W, methods: ["GET", "POST", "DELETE"] }, as = (r: any, role: Role, m: string) => code(go({ w: r }, "w", "", { role }, m));
+    expect(await as(all, "viewer", "GET")).toBe("ok");
+    expect(await as(all, "commenter", "POST")).toBe("not_allowed");
+    expect(await as(all, "contributor", "POST")).toBe("ok");
+    const strict = { ...all, role: { GET: "editor", DELETE: "owner" } };
+    expect([await as(strict, "contributor", "GET"), await as(strict, "editor", "GET"), await as(strict, "contributor", "POST"), await as(strict, "editor", "DELETE"), await as(strict, "owner", "DELETE")]).toEqual(["not_allowed", "ok", "ok", "not_allowed", "ok"]);
+    expect(await as({ ...all, role: "owner" }, "editor", "GET")).toBe("not_allowed");
+    // A method the route doesn't have isn't one anybody may use.
+    expect(await as(all, "owner", "PUT")).toBe("bad_method");
+  });
+  it("uses a key only in exactly the route its owner allowed", async () => {
+    oks = [markOf(W as any)];
+    expect(await code(go({ w: W }))).toBe("ok");
+    for (const change of [{ url: "https://api.weather.test/v1/refunds" }, { methods: ["GET", "POST"] }, { role: "viewer", methods: ["POST"] }, { perMinute: 600 }, { headers: { ...W.headers, "x-as": "admin" } }]) expect(await code(go({ w: { ...W, ...change } }, "w", "", { role: "owner" }, (change as any).methods?.at(-1) ?? "GET"))).toBe("needs_approval");
+    expect(await code(go({ w: { url: "https://api.weather.test/v1?key=%24%7BWEATHER_KEY%7D" } }))).toBe("needs_approval");
+    expect(sent).toHaveLength(1);
+    expect(await code(go({ w: { url: "https://api.weather.test/open" } }))).toBe("ok");
+  });
+  it("doesn't hand a kept answer to a route that may not have it", async () => {
+    oks = [markOf({ ...W, cache: 60 } as any)];
+    expect(await code(go({ w: { ...W, cache: 60 } }, "w", "", { role: "viewer" }, "GET", "kept"))).toBe("ok");
+    await go({ w: { ...W, cache: 60 } }, "w", "", { role: "viewer" }, "GET", "kept"); expect(sent).toHaveLength(1);
+    await go({ w: { url: W.url, cache: 60 } }, "w", "", { role: "viewer" }, "GET", "kept"); expect(sent).toHaveLength(2);
+    expect(await code(go({ w: { ...W, cache: 60, role: "owner" } }, "w", "", { role: "viewer" }, "GET", "kept"))).toBe("not_allowed");
+  });
+  it("sends nothing while a page is checked, and gives a token that only reads no key", async () => {
+    const all = { ...W, methods: ["GET", "POST"] }, open = { url: W.url, methods: ["GET", "POST"] };
+    expect(await code(go({ w: all }, "w", "", { role: "owner", check: true }, "POST"))).toBe("only_checking");
+    expect(await code(go({ w: open }, "w", "", { role: "owner", check: true }, "POST"))).toBe("only_checking");
+    expect(await code(go({ w: all }, "w", "", { role: "owner", check: true, reads: true }))).toBe("read_only");
+    expect(await code(go({ w: all }, "w", "", { role: "owner", reads: true }, "POST"))).toBe("read_only");
+    expect(sent).toHaveLength(0);
+    expect(await code(go({ w: open }, "w", "", { role: "owner", check: true, reads: true }))).toBe("ok");
+    expect(await code(go({ w: all }, "w", "", { role: "owner", check: true }))).toBe("ok");
   });
 });
 
