@@ -323,3 +323,17 @@ describe("the list of what each kit's element listens to", () => {
     expect(strays("div", ["color"])).toEqual([]);
   });
 });
+
+describe("signing out over https", () => {
+  it("clears the cookie, which a browser only allows with everything its name promises", async () => {
+    vi.resetModules(); vi.stubEnv("APP_URL", "https://pages.test");
+    try {
+      const { Hono } = await import("hono"), auth = await import("../server/auth.ts"), platform = await import("../server/platform.ts");
+      platform.setPlatform({ db: { q: async () => [], batch: async () => {} } } as any);
+      const app = new Hono().post("/out", async (c) => { await auth.endSession(c); return c.text("ok"); });
+      const r = await app.request("/out", { method: "POST", headers: { cookie: `${auth.COOKIE}=ses_x` } });
+      expect(r.status).toBe(200);
+      expect(r.headers.get("set-cookie")).toMatch(/^__Host-af=;.*Max-Age=0.*Path=\/.*Secure/);
+    } finally { vi.unstubAllEnvs(); vi.resetModules(); }
+  });
+});

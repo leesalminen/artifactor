@@ -29,7 +29,8 @@ export async function startSession(c: Context, userId: string) {
 export async function endSession(c: Context) {
   const token = getCookie(c, COOKIE);
   if (token) await q("delete from sessions where hash = ?", [sha256(token)]);
-  deleteCookie(c, COOKIE, { path: "/" });
+  // A __Host- cookie can only be cleared the way it was set.
+  deleteCookie(c, COOKIE, { path: "/", secure });
 }
 
 export async function userFromCookie(cookie: string | undefined): Promise<User | null> {
